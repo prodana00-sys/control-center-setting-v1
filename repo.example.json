@@ -1,0 +1,17 @@
+{
+  "name": "CC Corners Source",
+  "description": "Control Center corner radius for jinsb (iOS 27)",
+  "packages": [
+    {
+      "id": "com.example.cccorners",
+      "name": "CC Corners",
+      "version": "0.1.0",
+      "author": "you",
+      "description": "Corner radius of Control Center modules.",
+      "section": "Control Center",
+      "file": "packages/com.example.cccorners-0.1.0.json",
+      "sha256": "<computed by make_source.py>"
+    }
+  ],
+  "icon": "icon.png"
+}

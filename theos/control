@@ -1,0 +1,9 @@
+Package: com.example.cccorners
+Name: CC Corners
+Version: 0.1.0
+Architecture: iphoneos-arm64
+Description: Control Center corner radius (untested skeleton)
+Maintainer: you
+Author: you
+Section: Tweaks
+Depends: mobilesubstrate
