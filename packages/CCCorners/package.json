@@ -1,17 +1,103 @@
 {
   "id": "com.example.cccorners",
   "name": "CC Corners",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "you",
   "description": "Corner radius of Control Center modules, from square to circle. Class names not yet verified on a device.",
   "section": "Control Center",
   "prefs": [
-    {"key": "enabled", "title": "Enabled", "kind": "switch", "default": true},
-    {"key": "radius", "title": "1x1 modules, % (0 square, 100 circle)", "kind": "slider", "min": 0, "max": 100, "step": 1, "default": 100},
-    {"key": "largeRadius", "title": "Wide / tall modules, %", "kind": "slider", "min": 0, "max": 100, "step": 1, "default": 40},
-    {"key": "continuous", "title": "Continuous corners", "kind": "switch", "default": true},
-    {"key": "clip", "title": "Clip content", "kind": "switch", "default": true},
-    {"key": "glass", "title": "Also set glass shape (experimental)", "kind": "switch", "default": false},
-    {"key": "debug", "title": "Log found classes", "kind": "switch", "default": true}
+    {
+      "key": "enabled",
+      "title": "Enabled",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "radius",
+      "title": "Round buttons, %",
+      "kind": "slider",
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "default": 100
+    },
+    {
+      "key": "capsuleRadius",
+      "title": "Capsules (focus), %",
+      "kind": "slider",
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "default": 100
+    },
+    {
+      "key": "sliderRadius",
+      "title": "Vertical sliders, %",
+      "kind": "slider",
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "default": 100
+    },
+    {
+      "key": "largeRadius",
+      "title": "Large modules, %",
+      "kind": "slider",
+      "min": 0,
+      "max": 100,
+      "step": 1,
+      "default": 40
+    },
+    {
+      "key": "continuous",
+      "title": "Continuous corners",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "clip",
+      "title": "Clip content",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "glass",
+      "title": "Set Liquid Glass shape",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "masks",
+      "title": "Remove shape masks (risky)",
+      "kind": "switch",
+      "default": false
+    },
+    {
+      "key": "ios18Blur",
+      "title": "iOS 18 blur instead of glass",
+      "kind": "switch",
+      "default": false
+    },
+    {
+      "key": "material",
+      "title": "Blur: 0 ultra thin, 1 thin, 2 regular",
+      "kind": "slider",
+      "min": 0,
+      "max": 2,
+      "step": 1,
+      "default": 1
+    },
+    {
+      "key": "hook",
+      "title": "Reapply on layout",
+      "kind": "switch",
+      "default": true
+    },
+    {
+      "key": "debug",
+      "title": "Debug log",
+      "kind": "switch",
+      "default": true
+    }
   ]
 }
