@@ -1,7 +1,7 @@
 {
   "id": "com.example.cccorners",
   "name": "CC Corners",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "you",
   "description": "Corner radius of Control Center modules, from square to circle. Class names not yet verified on a device.",
   "section": "Control Center",
@@ -31,13 +31,13 @@
       "default": 100
     },
     {
-      "key": "sliderRadius",
-      "title": "Vertical sliders, %",
+      "key": "verticalRadius",
+      "title": "Brightness / volume, %",
       "kind": "slider",
       "min": 0,
       "max": 100,
       "step": 1,
-      "default": 100
+      "default": 45
     },
     {
       "key": "largeRadius",
@@ -89,7 +89,7 @@
     },
     {
       "key": "hook",
-      "title": "Reapply on layout",
+      "title": "Reapply on layout and tap",
       "kind": "switch",
       "default": true
     },
