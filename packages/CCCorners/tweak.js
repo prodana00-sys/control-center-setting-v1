@@ -15,7 +15,9 @@ const GLASS_VIEWS = [ // UIKit glass renderers seen in the device log (not CC el
 const BLUR_KEYS = /:(setEffect_|setHidden_|setBackgroundColor_)$/;
 
 const undo = new Map();    // hash:setter -> original value
-const blurs = new Map();   // glass view hash -> { blur, view, tile }
+const blurs = new Map();   // host view hash -> { blur, tile }
+const hidden = new Map();  // glass view hash -> { view, tile }
+const tried = new Set();   // glass views already handled by their layout hook
 const ours = new Set();    // hashes of our blurs
 const managed = new Map(); // effect view hash -> material
 const names = new Map();   // view hash -> class name (avoids repeated description())
@@ -30,11 +32,13 @@ let writing = false; // true while we call setEffect_ ourselves
 // Switches may arrive as true/false or 1/0 (also as text).
 const SWITCHES = { enabled: true, continuous: true, clip: true, glass: true, masks: false,
   ios18Blur: false, hook: true, debug: true };
+const SLIDERS = { radius: 100, capsuleRadius: 100, verticalRadius: 45, largeRadius: 40, material: 1 };
 function readPrefs() {
   KEYS.forEach((k) => {
     const v = pref(k);
-    P[k] = !(k in SWITCHES) ? v : v === undefined || v === null ? SWITCHES[k]
-      : v === true || v === 1 || v === "1" || v === "true";
+    const unset = v === undefined || v === null;
+    P[k] = !(k in SWITCHES) ? (unset ? SLIDERS[k] : Number(v))
+      : unset ? SWITCHES[k] : v === true || v === 1 || v === "1" || v === "true";
   });
 }
 readPrefs();
@@ -81,7 +85,7 @@ function rollback(keepBlur) {
   writing = false;
   if (keepBlur) return;
   blurs.forEach((e) => safe(() => e.blur.removeFromSuperview(), null, "remove blur"));
-  blurs.clear(); ours.clear(); managed.clear();
+  blurs.clear(); hidden.clear(); ours.clear(); managed.clear();
 }
 
 // ---------- shape ----------
@@ -125,19 +129,26 @@ function roundView(view, x) {
 const blurEffect = () => cls("UIBlurEffect").effectWithStyle_(
   DARK_MATERIALS[Math.min(2, Math.max(0, Math.round(Number(P.material) || 0)))]);
 
+const effectName = (e) => (String(safe(() => e.description(), "")).match(/^<\s*([\w.]+)/) || [])[1] || "?";
+
+// Do not rely on one class: anything that is not a classic blur or vibrancy counts.
+function isGlass(effect) {
+  if (!effect) return false;
+  const n = effectName(effect);
+  if (/Vibrancy|Container|Color|Filter/i.test(n)) return false;
+  if (/Glass/i.test(n) || isA(effect, "UIGlassEffect")) return true;
+  return !isA(effect, "UIBlurEffect") && !isA(effect, "UIVibrancyEffect");
+}
+
 // UIVisualEffectView: swap only the effect. An active (tinted) glass keeps its colour.
 function swapGlass(view, effect) {
   const key = view.hash();
-  const glass = isA(effect, "UIGlassEffect");
+  const glass = isGlass(effect);
   if (!glass && !managed.has(key)) return false;
   if (glass) {
     safe(() => {
-      const content = view.contentView(), tint = effect.tintColor();
-      if (tint) change(content, "backgroundColor", "setBackgroundColor_", tint);
-      else {
-        const old = undo.get(content.hash() + ":setBackgroundColor_");
-        if (old) content.setBackgroundColor_(old.value);
-      }
+      const tint = effect.tintColor();
+      if (tint) change(view.contentView(), "backgroundColor", "setBackgroundColor_", tint);
     });
     const saved = undo.get(key + ":setEffect_");
     if (saved) saved.value = effect; // roll back to the newest stock effect
@@ -151,43 +162,42 @@ function swapGlass(view, effect) {
   return true;
 }
 
-// Any other glass renderer: put a blur of the same frame below it, then hide it.
-function coverPlate(node, x, tile) {
+// Our own blur at the bottom of a host view (this call worked in 0.3.0).
+function ownBlur(key, host, frame, x, tile) {
   return safe(() => {
-    const view = node.view, key = view.hash(), parent = view.superview();
-    if (!parent) return false;
-    let blur = blurs.has(key) ? blurs.get(key).blur : null;
-    if (!blur) {
-      blur = cls("UIVisualEffectView").alloc().initWithEffect_(blurEffect()); // worked in 0.3.0
+    let e = blurs.get(key);
+    if (!e) {
+      const blur = cls("UIVisualEffectView").alloc().initWithEffect_(blurEffect());
       blur.setUserInteractionEnabled_(false);
-      blurs.set(key, { blur, view, tile });
+      e = { blur, tile, material: P.material };
+      blurs.set(key, e);
       ours.add(blur.hash());
     }
-    if (!blur.superview()) parent.insertSubview_belowSubview_(blur, view);
-    if (managed.get(blur.hash()) !== P.material) {
-      writing = true;
-      blur.setEffect_(blurEffect());
-      writing = false;
-      managed.set(blur.hash(), P.material);
-    }
-    blur.setFrame_(view.frame());
-    const layer = blur.layer();
-    layer.setCornerRadius_(x.r);
-    layer.setCornerCurve_(curveFor(x.pct));
-    blur.setClipsToBounds_(true);
-    change(view, "isHidden", "setHidden_", true);
+    if (!e.blur.superview()) host.insertSubview_atIndex_(e.blur, 0);
+    if (e.material !== P.material) { e.blur.setEffect_(blurEffect()); e.material = P.material; }
+    e.blur.setFrame_(frame);
+    e.blur.layer().setCornerRadius_(x.r);
+    e.blur.layer().setCornerCurve_(curveFor(x.pct));
+    e.blur.setClipsToBounds_(true);
     return true;
-  }, false, "cover glass");
+  }, false, "add blur");
+}
+
+function dropBlur(key) {
+  const e = blurs.get(key);
+  if (!e) return;
+  safe(() => e.blur.removeFromSuperview(), null, "release blur");
+  blurs.delete(key);
 }
 
 // Expanded module: give it its stock glass back.
 function release(tile) {
-  blurs.forEach((e, key) => {
+  blurs.forEach((e, key) => { if (e.tile === tile) dropBlur(key); });
+  hidden.forEach((e, key) => {
     if (e.tile !== tile) return;
-    safe(() => e.blur.removeFromSuperview(), null, "release blur");
     const id = key + ":setHidden_", u = undo.get(id);
     if (u) safe(() => { e.view.setHidden_(u.value); undo.delete(id); }, null, "release glass");
-    blurs.delete(key);
+    hidden.delete(key);
   });
 }
 
@@ -227,49 +237,74 @@ function apply(root) {
   const full = (n) => n.w >= w * 0.85 && n.h >= h * 0.85 && n.w <= w * 1.15 && n.h <= h * 1.15;
   const small = (n) => n.w >= 30 && n.w <= 100 && Math.abs(n.w - n.h) < 4;
 
-  if (!player) {
-    all.forEach((n) => {
-      if (ours.has(safe(() => n.view.hash(), 0))) return;
-      if (full(n)) {
-        roundView(n.view, base);
-        // Backing-less sublayers (fills, SDF glass) of background views only.
-        (safe(() => n.view.layer().sublayers(), []) || []).forEach((l) => safe(() => {
-          const s = l.bounds();
-          if (!l.delegate() && s[2] >= w * 0.85 && s[3] >= h * 0.85) roundLayer(l, base);
-        }));
-      } else if (small(n) && /Button|Toggle/i.test(n.name)) {
-        roundView(n.view, radiusFor("button", n.w, n.h));
-      }
-    });
-  }
+  // Outer shape: every module, the player too (largeRadius).
+  // Inner buttons and circles: never inside the player.
+  all.forEach((n) => {
+    if (full(n)) {
+      roundView(n.view, base);
+      (safe(() => n.view.layer().sublayers(), []) || []).forEach((l) => safe(() => {
+        const s = l.bounds();
+        if (!l.delegate() && s[2] >= w * 0.85 && s[3] >= h * 0.85) roundLayer(l, base);
+      }));
+    } else if (!player && small(n) && /Button|Toggle/i.test(n.name)) {
+      roundView(n.view, radiusFor("button", n.w, n.h));
+    }
+  });
 
-  let glass = 0, material = 0;
-  if (P.ios18Blur && cls("UIBlurEffect") && cls("UIVisualEffectView")) {
-    let skipBelow = Infinity; // children of a covered plate are already hidden
-    all.forEach((n, i) => {
-      if (n.depth > skipBelow) return;
-      skipBelow = Infinity;
-      if (/MTMaterialView/.test(n.name)) { material++; return; } // already classic blur
-      if (STATE.test(n.name)) return;
-      if (n.isEffect) {
-        if (swapGlass(n.view, safe(() => n.view.effect(), null))) glass++;
-      } else if (!n.parentIsEffect && i > 0 && PLATE.test(n.name) && !hasContent(all, i)) {
-        let x = base;
-        if (!full(n) && small(n) && !player) x = radiusFor("button", n.w, n.h);
-        else if (!full(n) || player) x = { r: safe(() => n.view.layer().cornerRadius(), 0), pct: 50 };
-        if (coverPlate(n, x, tile)) { glass++; skipBelow = n.depth; }
-      }
-    });
-  }
+  if (P.ios18Blur) blurModule(root, tile, all, { w, h, kind, base, player, full, small });
+}
 
-  const size = kind + " " + Math.round(w) + "x" + Math.round(h);
-  if (player) once("player", "player: radius left stock, including inner circles");
-  if (P.ios18Blur && !glass && !material) {
-    once("bad:" + size, "no glass yet: " + size + " views: " +
-      Array.from(new Set(all.map((n) => n.name))).join(","));
-  } else {
-    once("ok:" + size, "ok " + size + " glass=" + glass + " material=" + material);
-  }
+function blurModule(root, tile, all, m) {
+  if (!cls("UIBlurEffect") || !cls("UIVisualEffectView")) { once("err:cls", "err: blur classes not found"); return; }
+  // Shape of a blur that replaces inner glass. Inside the player: the stock shape.
+  const innerShape = (n) => {
+    if (!m.player && m.small(n)) return radiusFor("button", n.w, n.h);
+    const r = safe(() => n.view.layer().cornerRadius(), 0);
+    return { r: r || (Math.abs(n.w - n.h) < 4 ? n.w / 2 : 0), pct: 100 };
+  };
+  let swapped = 0, plates = 0, material = 0, fullSwap = false;
+  const glassViews = [], effects = [];
+  all.forEach((n, i) => {
+    if (/MTMaterialView/.test(n.name)) { if (m.full(n)) material++; return; }
+    if (STATE.test(n.name)) return;
+    if (n.isEffect) {
+      const effect = safe(() => n.view.effect(), null);
+      if (effect) effects.push(effectName(effect));
+      if (!swapGlass(n.view, effect)) return;
+      swapped++;
+      if (m.full(n)) fullSwap = true;
+      else {
+        const x = innerShape(n), layer = n.view.layer();
+        change(layer, "cornerRadius", "setCornerRadius_", x.r);
+        change(n.view, "clipsToBounds", "setClipsToBounds_", true);
+      }
+    } else if (i > 0 && PLATE.test(n.name) && !hasContent(all, i) &&
+               !(n.parentIsEffect && !/Glass/i.test(n.name))) {
+      glassViews.push(n);
+    }
+  });
+
+  // Base blur under the module, also before any glass exists.
+  const key = root.hash();
+  let base = false;
+  if (fullSwap || material) dropBlur(key);
+  else base = ownBlur(key, root, root.bounds(), m.base, tile);
+
+  glassViews.forEach((n) => {
+    // Never hide glass without something in its place.
+    let ok = m.full(n) && (base || fullSwap || material > 0);
+    if (!m.full(n)) ok = safe(() => ownBlur(n.view.hash(), n.view.superview(), n.view.frame(), innerShape(n), tile), false);
+    if (!ok) return;
+    change(n.view, "isHidden", "setHidden_", true);
+    hidden.set(n.view.hash(), { view: n.view, tile });
+    plates++;
+  });
+
+  const size = m.kind + " " + Math.round(m.w) + "x" + Math.round(m.h);
+  const stats = " swapped=" + swapped + " hidden=" + plates + " base=" + (base ? 1 : 0) + " material=" + material;
+  if (swapped || plates || material) once("ok:" + size, "ok " + size + stats);
+  else once("bad:" + size, "no glass yet: " + size + stats + " effects=" + (effects.join(",") || "-") +
+       " views: " + Array.from(new Set(all.map((n) => n.name))).join(","));
 }
 
 // ---------- scheduling: one queued pass per module, no repeated work ----------
@@ -319,16 +354,20 @@ function sweep(all) {
   discover().forEach((v) => { if (all || visible(v)) queue(v, 0.01 + 0.012 * i++); });
 }
 
-if (P.hook) {
+let hooksInstalled = false;
+const hooking = () => active() && P.hook;
+function installHooks() {
+  if (hooksInstalled || !P.hook) return;
+  hooksInstalled = true;
   if (cls(CONTAINER)) {
     // isA: a hook on an inherited method may also see other views.
     hook(CONTAINER, "didMoveToWindow", (self, orig) => {
       orig();
-      if (active() && isA(self, CONTAINER)) queue(self, 0.01);
+      if (hooking() && isA(self, CONTAINER)) queue(self, 0.01);
     });
     hook(CONTAINER, "layoutSubviews", (self, orig) => {
       orig();
-      if (active() && isA(self, CONTAINER)) queue(self);
+      if (hooking() && isA(self, CONTAINER)) queue(self);
     });
   }
   // A glass renderer that appears while the panel opens: cover it in its first layout.
@@ -336,11 +375,12 @@ if (P.hook) {
     if (!cls(name)) return;
     hook(name, "layoutSubviews", (self, orig) => {
       orig();
-      if (!active() || !P.ios18Blur) return;
+      if (!hooking() || !P.ios18Blur) return;
       safe(() => {
-        if (blurs.has(self.hash())) return; // already covered: nothing to do
+        const key = self.hash();
+        if (tried.has(key)) return; // once per glass view; later changes are queued
         const tile = tileOf(self);
-        if (tile) apply(tile);
+        if (tile) { tried.add(key); apply(tile); }
       }, null, "glass hook");
     });
   });
@@ -348,7 +388,7 @@ if (P.hook) {
     // Glass installed while the panel opens or after a tap: replace it at once.
     hook("UIVisualEffectView", "setEffect:", (self, orig, effect) => {
       orig(effect);
-      if (writing || !active() || !P.ios18Blur || !isA(effect, "UIGlassEffect")) return;
+      if (writing || !hooking() || !P.ios18Blur || !isGlass(effect)) return;
       safe(() => {
         if (!managed.has(self.hash()) && !tileOf(self)) return;
         if (!ours.has(self.hash())) swapGlass(self, effect);
@@ -359,19 +399,26 @@ if (P.hook) {
     if (!safe(() => cls(LOOSE).instancesRespondToSelector_(sel), false)) return;
     hook(LOOSE, sel, (self, orig, value) => {
       orig(value);
-      if (active() && isA(self, LOOSE)) queue(tileOf(self) || self, 0.05);
+      if (hooking() && isA(self, LOOSE)) queue(tileOf(self) || self, 0.05);
     });
   });
 }
 
 function refresh() {
+  const before = P.ios18Blur;
   readPrefs();
-  rollback(active() && !!P.ios18Blur);
-  Object.keys(logged).forEach((k) => delete logged[k]);
+  rollback(active() && P.ios18Blur);
+  tried.clear();
+  if (before !== P.ios18Blur) Object.keys(logged).forEach((k) => delete logged[k]);
+  installHooks();
   sweep(true);
 }
 
+installHooks();
+once("start", "start: enabled=" + P.enabled + " ios18Blur=" + P.ios18Blur + " hook=" + P.hook +
+     " large=" + P.largeRadius);
 sweep(true);
-every(P.hook ? 1.5 : 0.5, () => sweep(false)); // safety net only
+let ticks = 0; // with hooks on, the timer is only a safety net (every 1.5 s)
+every(0.5, () => { if (!P.hook || ++ticks % 3 === 0) sweep(false); });
 onPrefs(refresh);
 onSwitch((value) => { on = value; refresh(); });
