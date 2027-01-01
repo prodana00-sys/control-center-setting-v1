@@ -1,0 +1,61 @@
+name: build
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  theos:            # optional .deb; jinsb does not use it
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Theos and ldid
+        run: |
+          brew install ldid make
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+      - name: Build
+        working-directory: theos
+        run: |
+          export THEOS="$HOME/theos"
+          export PATH="$(brew --prefix make)/libexec/gnubin:$PATH"
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: theos/packages/*.deb
+
+  source:
+    needs: theos
+    if: ${{ !cancelled() }}    # a Theos failure must not block the source
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}repo.json
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: 34306/jinsb
+          ref: 83559cc1d66def7ddd465d0cb57798d9bd9bd337   # pinned builder
+          path: .jinsb
+      - run: python3 build.py --jinsb .jinsb
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: deb
+          path: public/downloads
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: public
+      - id: deploy
+        uses: actions/deploy-pages@v4
