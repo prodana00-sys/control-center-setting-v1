@@ -18,6 +18,11 @@ const BLUR_KEYS = /:(setEffect_|setHidden_|setBackgroundColor_)$/;
 const STATE = /Highlight|Selected|Selection|Active/i; // [VERIFY IN DUMP] pressed / on layers
 let busy = false; // true while we write, so that our own hooks ignore it
 const logged = {};
+const cards = new Map();     // glass view hash -> large media card we replaced
+const notCard = new Map();   // glass view hash -> failed checks (content may load late)
+const seenGlass = new Set(); // glass views that already caused a full pass
+const classes = new Map();   // cls() cache: isA runs for every layer
+const MEDIA = /MRU|NowPlaying|MediaControl|Transport|Artwork/i; // [VERIFY IN DUMP]
 let on = true;
 
 // Same values as package.json, used when the bridge has nothing stored.
@@ -48,7 +53,15 @@ function className(o) {
   const m = String(safe(() => o.description(), "")).match(/^<\s*([\w.]+)/);
   return m ? m[1] : "?";
 }
-const isA = (o, name) => !!(o && cls(name) && safe(() => o.isKindOfClass_(cls(name)), false));
+function klass(name) {
+  let c = classes.get(name);
+  if (!c) { c = cls(name); if (c) classes.set(name, c); }
+  return c;
+}
+const isA = (o, name) => {
+  const c = o && klass(name);
+  return !!c && !!safe(() => o.isKindOfClass_(c), false);
+};
 
 function same(a, b) {
   if (a === b) return true;
@@ -89,7 +102,8 @@ function release(st) {
   removeBlur(st);
   st.hidden.forEach((v) => restore(v, "setHidden_"));
   st.hidden.clear();
-  st.last = null;
+  st.sig = null;
+  st.probe = null;
 }
 
 // keepBlur: settings changed but ios18Blur stays on, so do not flash stock glass.
@@ -101,7 +115,11 @@ function rollback(keepBlur) {
       safe(() => u.obj[u.setter](u.value), null, "restore " + u.setter);
       undo.delete(key);
     });
-    if (keepBlur) { states.forEach((st) => { st.last = null; }); return; }
+    notCard.clear();
+    seenGlass.clear();
+    if (keepBlur) { states.forEach((st) => { st.sig = null; st.tries = 0; }); return; }
+    cards.forEach(removeBlur);
+    cards.clear();
     states.forEach(removeBlur);
     states.clear();
     managed.clear();
@@ -180,6 +198,19 @@ function hasContent(view, depth) {
     (depth < 5 && hasContent(s, depth + 1)));
 }
 
+// A grey or dim colour painted as a flat fill would cover the blur. Only a clearly
+// coloured, or solid white ("on"), fill is worth keeping.
+function isAccent(color) {
+  if (!color) return false;
+  const text = String(safe(() => color.description(), ""));
+  const m = text.match(/(SRGB|Gray)ColorSpace\s+([-\d.\s]+)/);
+  if (!m) { once("color:" + text, "colour not parsed, dropped: " + text); return false; }
+  const v = m[2].trim().split(/\s+/).map(Number);
+  const alpha = v[v.length - 1], rgb = v.slice(0, -1);
+  const low = Math.min(...rgb), high = Math.max(...rgb);
+  return alpha > 0.3 && (high - low > 0.25 || (low > 0.8 && alpha > 0.8));
+}
+
 // Replace glass with blur; an active (tinted) glass keeps its colour.
 function swapGlass(view) {
   const key = view.hash();
@@ -190,7 +221,7 @@ function swapGlass(view) {
   if (glass) {
     const tint = safe(() => effect.tintColor(), null);
     const content = safe(() => view.contentView(), null);
-    if (content && tint) change(content, "backgroundColor", "setBackgroundColor_", tint);
+    if (content && isAccent(tint)) change(content, "backgroundColor", "setBackgroundColor_", tint);
     else if (content) restore(content, "setBackgroundColor_");
     const saved = undo.get(key + ":setEffect_");
     if (saved) saved.value = effect; // roll back to the newest stock effect
@@ -249,6 +280,10 @@ function classicBlur(st, nodes, bg, r, pct, player) {
   const glass = bg.filter((n) => n.view && /Glass/i.test(n.name) && !STATE.test(n.name) &&
     !isA(n.view, "UIVisualEffectView") && !hasContent(n.view, 0));
   glass.forEach((n) => watch(n.name));
+  // A neutral effect-background view outside any effect view is a flat grey fill.
+  const fills = player ? [] : bg.filter((n) => n.view && n.name === "_UIVisualEffectBackgroundView" &&
+    !isA(safe(() => n.view.superview(), null), "UIVisualEffectView") && !hasContent(n.view, 0) &&
+    !isAccent(safe(() => n.view.backgroundColor(), null)));
 
   const native = bg.some(isMaterial);
   // No glass yet is normal on the first frame: put our blur there before it arrives.
@@ -260,12 +295,20 @@ function classicBlur(st, nodes, bg, r, pct, player) {
     own = placeBlur(st, stock || r, pct);
   } else if (covered || !st.hidden.size) removeBlur(st);
 
-  if (own || covered) glass.forEach((n) => { // never hide glass without a blur in place
+  if (own || covered) glass.concat(fills).forEach((n) => { // never hide without a blur in place
     st.hidden.set(n.view.hash(), n.view);
     change(n.view, "isHidden", "setHidden_", true);
     once("hid:" + n.name, "hidden: " + n.name);
   });
   return own ? "own" : swapped ? "swap" : native ? "native" : "";
+}
+
+// For the log: which full-size layers carry their own colour (grey stubs show up here).
+function colours(nodes) {
+  return nodes.filter((n) => n.view).map((n) => {
+    const c = safe(() => n.view.backgroundColor(), null);
+    return c ? n.name + "[" + safe(() => c.description(), "?") + "]" : null;
+  }).filter(Boolean).join("; ");
 }
 
 // One line per module type; full class list only for problems.
@@ -276,6 +319,7 @@ function report(kind, w, h, nodes, bg, blurred, r, player) {
   once("rep:" + size + ":" + blurred + ":" + problem,
        (problem ? "PROBLEM " : "ok ") + size + " r=" + Math.round(r) + " bg=" + bg.length +
        " blur=" + (blurred || "none") + names);
+  if (flag("debug")) once("col:" + size, "colours " + size + ": " + (colours(bg) || "none"));
 }
 
 const isRoot = (v) => ROOTS.some((name) => isA(v, name));
@@ -285,10 +329,14 @@ function isExpanded(v) {
 }
 
 // Outermost collapsed module that holds the view: one module, one blur.
+// An expanded media module owns everything inside it.
 function rootOf(view) {
   let v = view, found = null;
   for (let i = 0; v && i < 14; i++) {
-    if (isRoot(v) && !isExpanded(v)) found = v;
+    if (isRoot(v)) {
+      if (!isExpanded(v)) found = v;
+      else { const st = states.get(v.hash()); if (st && st.media) return v; }
+    }
     v = safe(() => v.superview(), null);
   }
   return found;
@@ -297,8 +345,124 @@ function rootOf(view) {
 function stateFor(root) {
   const key = root.hash();
   let st = states.get(key);
-  if (!st) states.set(key, st = { root, blur: null, hidden: new Map(), player: false, last: null });
+  if (!st) states.set(key, st = { root, blur: null, hidden: new Map(), player: false,
+    media: false, sig: null, ok: false, walkedAt: 0, pending: false, tries: 0, probe: null });
   return st;
+}
+
+function tree(root) {
+  const seen = new Set(); // our own blur views are not part of the module
+  const skip = (s) => { if (s.blur) safe(() => seen.add(s.blur.layer().hash())); };
+  states.forEach(skip);
+  cards.forEach(skip);
+  const nodes = [];
+  walk(root.layer(), 0, nodes, seen);
+  return nodes;
+}
+
+// ---- Large media card (expanded player / media page) ----
+const isLarge = (v) => {
+  const b = safe(() => v.bounds(), null);
+  return !!b && b[2] >= 200 && b[3] >= 300;
+};
+const isGlassView = (v) => isA(v, "UIVisualEffectView")
+  ? managed.has(v.hash()) || isA(safe(() => v.effect(), null), "UIGlassEffect")
+  : /Glass/i.test(className(v));
+
+function hasMedia(view) {
+  let v = view;
+  for (let i = 0; v && i < 5; i++) {
+    if (isA(v, "UIWindow")) return false;
+    if (tree(v).some((n) => MEDIA.test(n.name))) return true;
+    v = safe(() => v.superview(), null);
+  }
+  return false;
+}
+
+function dropCard(key) {
+  const c = cards.get(key);
+  if (!c) return;
+  removeBlur(c);
+  restore(c.view, "setHidden_");
+  cards.delete(key);
+}
+
+// Only the card background changes: no rounding, no walk over controls or artwork.
+function cardPass(view) {
+  if (!flag("ios18Blur")) return;
+  const key = view.hash();
+  if (!isLarge(view)) { dropCard(key); return; }
+  let card = cards.get(key);
+  if (!card) {
+    if ((notCard.get(key) || 0) >= 3) return;
+    if (!hasMedia(view)) { notCard.set(key, (notCard.get(key) || 0) + 1); return; }
+    card = { view, blur: null };
+  }
+  if (isA(view, "UIVisualEffectView")) { // keeps its own shape and contentView
+    if (swapGlass(view)) {
+      cards.set(key, card);
+      once("card", "ok expanded media: effect swapped in " + className(view));
+    }
+    return;
+  }
+  const name = className(view);
+  watch(name);
+  if (hasContent(view, 0)) { once("card:" + name, "PROBLEM expanded media: glass holds content: " + name); return; }
+  const host = safe(() => view.superview(), null);
+  if (!host) return;
+  safe(() => {
+    if (!card.blur) {
+      card.blur = klass("UIVisualEffectView").alloc().initWithEffect_(blurEffect());
+      card.blur.setUserInteractionEnabled_(false);
+      card.blur.setAutoresizingMask_(18);
+      card.material = materialIndex();
+    }
+    if (card.material !== materialIndex()) {
+      card.blur.setEffect_(blurEffect());
+      card.material = materialIndex();
+    }
+    if (!card.blur.superview()) host.insertSubview_belowSubview_(card.blur, view);
+    card.blur.setFrame_(view.frame());
+    // Stock shape of the glass we replace.
+    const radius = safe(() => view.effectiveRadiusForCorner_(1), 0) ||
+      safe(() => view.layer().cornerRadius(), 0) || 38;
+    card.blur.layer().setCornerRadius_(radius);
+    card.blur.layer().setCornerCurve_("continuous");
+    card.blur.setClipsToBounds_(true);
+    safe(() => { const c = view.cornerConfiguration(); if (c) card.blur.setCornerConfiguration_(c); });
+    cards.set(key, card);
+    change(view, "isHidden", "setHidden_", true);
+    once("card", "ok expanded media: own blur under " + name + " r=" + Math.round(radius));
+  }, null, "media card");
+}
+
+function expandedPass(st) {
+  const nodes = tree(st.root);
+  st.media = nodes.some((n) => MEDIA.test(n.name));
+  once("exp:" + st.media, "expanded media=" + st.media + " views: " +
+    Array.from(new Set(nodes.filter((n) => n.view).map((n) => n.name))).join(","));
+  if (st.media) nodes.forEach((n) => {
+    // nested modules handled before must not keep their own blur
+    const other = n.view && states.get(n.view.hash());
+    if (other && other !== st) release(other);
+    if (n.view && n.w >= 200 && n.h >= 300 && isGlassView(n.view)) cardPass(n.view);
+  });
+}
+
+// ---- Cache ----
+// Cheap upkeep of a finished module. false means a full pass is needed.
+function maintain(st) {
+  if (st.blur && !safe(() => st.blur.superview(), null)) return false;
+  if (st.probe && !same(safe(() => st.probe.layer.cornerRadius(), null), st.probe.r)) return false;
+  if (flag("ios18Blur")) st.hidden.forEach((v) => change(v, "isHidden", "setHidden_", true));
+  return true;
+}
+
+// One trailing full pass after animation or late glass.
+function settle(st) {
+  if (st.pending) return;
+  st.pending = true;
+  after(0.25, () => { st.pending = false; safe(() => apply(st.root, true), null, "settle"); });
 }
 
 function apply(root, force) {
@@ -308,22 +472,33 @@ function apply(root, force) {
   const w = b[2], h = b[3];
   if (!(w > 1 && h > 1)) return;
   const st = stateFor(root);
-  if (isExpanded(root)) { // expanded module: stock look
-    busy = true;
-    try { release(st); } finally { busy = false; }
+  const expanded = isExpanded(root);
+  const sig = Math.round(w) + "x" + Math.round(h) + ":" + materialIndex() + ":" + flag("ios18Blur");
+  const now = Date.now();
+  if (!force && st.sig === sig && st.ok && (expanded || maintain(st))) return;
+  if (!force && st.walkedAt && now - st.walkedAt < 150) { // animation tick
+    if (!expanded) maintain(st);
+    settle(st);
     return;
   }
-  const size = w + "x" + h, now = Date.now();
-  // Skip repeats only after a pass that finished the job.
-  if (!force && st.last && st.last.size === size && st.last.ok && now - st.last.time < 200) return;
 
   busy = true;
   try {
-    const seen = new Set(); // our own blur views are not part of the module
-    states.forEach((s) => { if (s.blur) safe(() => seen.add(s.blur.layer().hash())); });
-    const nodes = [];
-    walk(root.layer(), 0, nodes, seen);
-    if (!nodes.length) return;
+    st.walkedAt = now;
+    st.sig = sig;
+    if (expanded) { // expanded module: stock shape, blur only behind media
+      release(st);
+      expandedPass(st);
+      st.sig = sig;
+      st.ok = true;
+      return;
+    }
+    if (st.media) { // collapsed again
+      st.media = false;
+      Array.from(cards.keys()).forEach((k) => { if (!isLarge(cards.get(k).view)) dropCard(k); });
+    }
+    const nodes = tree(root);
+    if (!nodes.length) { st.ok = false; return; }
     // A nested module that was handled on its own must not keep a second blur.
     nodes.forEach((n) => {
       const other = n.view && states.get(n.view.hash());
@@ -340,7 +515,9 @@ function apply(root, force) {
       st.player = true;
       nodes.forEach(unround);
       release(st);
+      st.sig = sig;
     }
+    st.probe = null;
     if (st.player) {
       once("player", "player: radius left stock, including inner circles");
     } else {
@@ -350,19 +527,22 @@ function apply(root, force) {
       nodes.filter((n) => !isBg(n) && n.view && /Button|Toggle/i.test(n.name) &&
           n.w >= 30 && n.w <= 100 && Math.abs(n.w - n.h) < 4)
         .forEach((n) => { const x = radiusFor("button", n.w, n.h); roundNode(n, x.r, x.pct); });
+      if (bg.length) st.probe = { layer: bg[0].layer, r };
     }
 
     const blurred = flag("ios18Blur") ? classicBlur(st, nodes, bg, r, pct, st.player) : "";
-    st.last = { size, time: now, ok: !flag("ios18Blur") || !!blurred };
+    st.ok = !flag("ios18Blur") || !!blurred || st.player;
+    st.tries = st.ok ? 0 : st.tries + 1;
     report(kind, w, h, nodes, bg, blurred, r, st.player);
   } finally { busy = false; }
 }
 
-function applyAll() {
+// all: full pass (start, settings). Otherwise only modules that hooks did not finish.
+function applyAll(all) {
   if (!active()) return;
   const roots = new Map();
   ROOTS.forEach((name) => {
-    if (!cls(name)) { once(name, name + ": class NOT found"); return; }
+    if (!klass(name)) { once(name, name + ": class NOT found"); return; }
     const list = views(name) || [];
     if (list.length) once(name, name + ": " + list.length + " view(s)");
     list.forEach((v) => safe(() => {
@@ -370,17 +550,43 @@ function applyAll() {
       roots.set(root.hash(), root);
     }, null, "find " + name));
   });
-  roots.forEach((v) => safe(() => apply(v, true), null, "apply"));
+  roots.forEach((v) => safe(() => {
+    const st = states.get(v.hash());
+    if (all || !st || (!st.ok && st.tries < 3)) apply(v, all);
+  }, null, "apply"));
+  // Media cards that live outside our module classes.
+  ["UIVisualEffectView", ...watched].forEach((name) => safe(() => (views(name) || []).forEach((v) => {
+    if (isLarge(v) && !cards.has(v.hash()) && isGlassView(v)) {
+      busy = true;
+      try { cardPass(v); } finally { busy = false; }
+    }
+  }), null, "cards " + name));
 }
 
 // Synchronous: runs in the same pass as the hooked call, before the frame is drawn.
 function touch(view, force) {
   if (busy || !active() || !flag("hook")) return;
   safe(() => {
-    if (isRoot(view) && isExpanded(view)) { apply(view, true); return; }
+    if (isRoot(view) && isExpanded(view)) { apply(view, force); return; }
     const root = rootOf(view);
     if (root) apply(root, force);
   }, null, "hook");
+}
+
+// A glass view was laid out, attached or given a glass effect.
+function glassEvent(view) {
+  if (busy || !active() || !flag("hook") || !flag("ios18Blur")) return;
+  safe(() => {
+    const key = view.hash();
+    if (cards.has(key) || isLarge(view)) {
+      busy = true;
+      try { cardPass(view); } finally { busy = false; }
+      return;
+    }
+    const first = !seenGlass.has(key);
+    if (first && rootOf(view)) seenGlass.add(key);
+    touch(view, first);
+  }, null, "glass hook");
 }
 
 // Hook a glass class the first time we meet it: Swift names change between builds.
@@ -390,35 +596,48 @@ function watch(name) {
   after(0, () => ["didMoveToWindow", "layoutSubviews"].forEach((sel) => safe(() => {
     hook(name, sel, (self, orig) => {
       orig();
-      if (!safe(() => self.isHidden(), false)) touch(self, true);
+      if (!safe(() => self.isHidden(), false)) glassEvent(self);
     });
   }, null, "watch " + sel)));
 }
 
 function reapply(view) {
-  touch(view, true);
-  after(0.35, () => touch(view, true)); // after the press animation
+  touch(view, false); // cheap upkeep now
+  after(0.35, () => touch(view, true)); // full pass after the press animation
 }
 
 // Hooks are always installed; the "hook" switch is read each time they fire.
 function installHooks() {
   ROOTS.forEach((name) => {
-    if (!cls(name)) return;
-    ["didMoveToWindow", "layoutSubviews"].forEach((sel) => safe(() => {
-      hook(name, sel, (self, orig) => { orig(); touch(self, false); });
-    }, null, name + " " + sel));
+    if (!klass(name)) return;
+    safe(() => hook(name, "layoutSubviews", (self, orig) => { orig(); touch(self, false); }), null, name + " layout");
+    safe(() => hook(name, "didMoveToWindow", (self, orig) => {
+      orig();
+      if (!safe(() => self.window(), true)) return; // leaving the screen
+      touch(self, false);
+      safe(() => { // glass may arrive later: look once more
+        const root = rootOf(self), st = root && states.get(root.hash());
+        if (st && active() && flag("hook")) settle(st);
+      }, null, "attach");
+    }), null, name + " window");
     ["setHighlighted:", "setSelected:"].forEach((sel) => {
       if (!safe(() => cls(name).instancesRespondToSelector_(sel), false)) return;
       safe(() => hook(name, sel, (self, orig, value) => { orig(value); reapply(self); }), null, name + " " + sel);
     });
   });
-  // iOS puts glass back on press / state change: swap it again immediately.
-  if (!cls("UIVisualEffectView")) return;
+  // iOS puts glass back on press / state change: swap it again immediately, no walk.
+  watch("UIKit._GlassGroupView");
+  if (!klass("UIVisualEffectView")) return;
   const onEffect = (self) => {
     if (busy || !active() || !flag("hook") || !flag("ios18Blur")) return;
     safe(() => {
       if (!isA(self, "UIVisualEffectView") || STATE.test(className(self))) return;
-      if (managed.has(self.hash()) || isA(self.effect(), "UIGlassEffect")) touch(self, true);
+      const glass = isA(self.effect(), "UIGlassEffect");
+      if (managed.has(self.hash())) {
+        if (!glass) return;
+        busy = true;
+        try { swapGlass(self); } finally { busy = false; }
+      } else if (glass) glassEvent(self);
     }, null, "effect hook");
   };
   safe(() => hook("UIVisualEffectView", "setEffect:", (self, orig, effect) => { orig(effect); onEffect(self); }), null, "setEffect:");
@@ -436,12 +655,19 @@ function refresh() {
   rollback(active() && flag("ios18Blur"));
   Object.keys(logged).forEach((k) => delete logged[k]);
   logSettings();
-  applyAll();
+  applyAll(true);
+}
+
+// With hooks on, the timer is only a rare safety net.
+let tick = 0;
+function fallback() {
+  if (!flag("hook")) applyAll(true);
+  else if (++tick % 6 === 0) applyAll(false); // every 3 s
 }
 
 logSettings();
 installHooks();
-applyAll(); // first pass now, not after the first timer tick
-every(0.5, applyAll); // fallback only
+applyAll(true); // first pass now, not after the first timer tick
+every(0.5, fallback);
 onPrefs(refresh);
 onSwitch((value) => { on = value; refresh(); });
