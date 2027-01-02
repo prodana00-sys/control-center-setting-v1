@@ -19,20 +19,22 @@ const BLUR_KEYS = /:(setEffect_|setHidden_|setBackgroundColor_)$/;
 const undo = new Map();    // hash:setter -> original value
 const blurs = new Map();   // host view hash -> { blur, tile }
 const hidden = new Map();  // glass view hash -> { view, tile }
-const tried = new Set();   // glass views already handled by their layout hook
+const pool = [];           // detached blurs, reused instead of allocating new ones
+const owners = new Map();  // view hash -> owning module (cached superview walk)
+const BUTTON = /RoundButton|ToggleButton/; // their glass draws the on-state colour
 const ours = new Set();    // hashes of our blurs
 const managed = new Map(); // effect view hash -> material
 const names = new Map();   // view hash -> class name (avoids repeated description())
 const modules = new Map(); // module hash -> { view, queued, last }
 const logged = {};
 const KEYS = ["enabled", "radius", "capsuleRadius", "verticalRadius", "largeRadius",
-  "continuous", "clip", "glass", "masks", "ios18Blur", "material", "hook", "debug"];
+  "continuous", "clip", "glass", "ios18Blur", "material", "hook", "debug"];
 let P = {};
 let on = true;
 let writing = false; // true while we call setEffect_ ourselves
 
 // Switches may arrive as true/false or 1/0 (also as text).
-const SWITCHES = { enabled: true, continuous: true, clip: true, glass: true, masks: false,
+const SWITCHES = { enabled: true, continuous: true, clip: true, glass: true,
   ios18Blur: false, hook: true, debug: true };
 const SLIDERS = { radius: 100, capsuleRadius: 100, verticalRadius: 45, largeRadius: 40, material: 1 };
 function readPrefs() {
@@ -87,7 +89,7 @@ function rollback(keepBlur) {
   writing = false;
   if (keepBlur) return;
   blurs.forEach((e) => safe(() => e.blur.removeFromSuperview(), null, "remove blur"));
-  blurs.clear(); hidden.clear(); ours.clear(); managed.clear();
+  blurs.clear(); hidden.clear(); ours.clear(); managed.clear(); pool.length = 0;
 }
 
 // ---------- shape ----------
@@ -124,7 +126,6 @@ function roundView(view, x) {
       if (undo.has(key)) undo.get(key).r = x.r;
     }, null, "glass shape");
   }
-  if (P.masks && safe(() => layer.mask(), null)) change(layer, "mask", "setMask_", null);
 }
 
 // ---------- blur ----------
@@ -165,22 +166,33 @@ function swapGlass(view, effect) {
 }
 
 // Our own blur at the bottom of a host view (this call worked in 0.3.0).
-function ownBlur(key, host, frame, x, tile) {
+function ownBlur(key, host, frame, x, tile, fill) {
   return safe(() => {
     let e = blurs.get(key);
     if (!e) {
-      const blur = cls("UIVisualEffectView").alloc().initWithEffect_(blurEffect());
-      blur.setUserInteractionEnabled_(false);
-      e = { blur, tile, material: P.material };
+      e = pool.pop();
+      if (!e) {
+        const blur = cls("UIVisualEffectView").alloc().initWithEffect_(blurEffect());
+        blur.setUserInteractionEnabled_(false);
+        ours.add(blur.hash());
+        e = { blur, material: P.material };
+      }
+      e.tile = tile; e.sig = "";
       blurs.set(key, e);
-      ours.add(blur.hash());
     }
     if (!e.blur.superview()) host.insertSubview_atIndex_(e.blur, 0);
     if (e.material !== P.material) { e.blur.setEffect_(blurEffect()); e.material = P.material; }
+    const sig = String(frame) + "/" + x.r + "/" + x.pct + "/" + !!fill;
+    if (e.sig === sig) return true;
+    e.sig = sig;
     e.blur.setFrame_(frame);
+    e.blur.setAutoresizingMask_(18); // follow the host while it animates
     e.blur.layer().setCornerRadius_(x.r);
     e.blur.layer().setCornerCurve_(curveFor(x.pct));
     e.blur.setClipsToBounds_(true);
+    // A light fill keeps a slider track visible on a dark background.
+    safe(() => e.blur.contentView().setBackgroundColor_(
+      cls("UIColor").colorWithWhite_alpha_(1, fill ? 0.1 : 0)), null, "fill");
     return true;
   }, false, "add blur");
 }
@@ -190,6 +202,7 @@ function dropBlur(key) {
   if (!e) return;
   safe(() => e.blur.removeFromSuperview(), null, "release blur");
   blurs.delete(key);
+  pool.push(e);
 }
 
 // Expanded module: give it its stock glass back.
@@ -216,7 +229,8 @@ function collect(layer, depth, parent, out, steps) {
     const b = safe(() => owner.bounds(), [0, 0, 0, 0]);
     node = { view: owner, name, depth, w: b[2], h: b[3],
              isEffect: /VisualEffectView$/.test(name) || isA(owner, "UIVisualEffectView"),
-             parentIsEffect: !!(parent && parent.isEffect), parent: parent && parent.view };
+             parentIsEffect: !!(parent && parent.isEffect), parent: parent && parent.view,
+             inButton: !!(parent && parent.inButton) || BUTTON.test(name) };
     out.push(node);
     depth++;
   }
@@ -276,7 +290,7 @@ function blurModule(root, tile, all, m) {
   const glassViews = [], effects = [];
   all.forEach((n, i) => {
     if (/MTMaterialView/.test(n.name)) { if (m.full(n)) material++; return; }
-    if (STATE.test(n.name)) return;
+    if (STATE.test(n.name) || n.inButton) return;
     if (n.isEffect) {
       const effect = safe(() => n.view.effect(), null);
       if (effect) effects.push(effectName(effect));
@@ -297,12 +311,12 @@ function blurModule(root, tile, all, m) {
   // Base blur under the module, also before any glass exists.
   const key = root.hash();
   let base = false;
-  if (fullSwap || material) dropBlur(key);
-  else base = ownBlur(key, root, root.bounds(), m.base, tile);
+  if (fullSwap) dropBlur(key);
+  else base = ownBlur(key, root, root.bounds(), m.base, tile, m.kind === "slider");
 
   glassViews.forEach((n) => {
     // Never hide glass without something in its place.
-    let ok = m.full(n) && (base || fullSwap || material > 0);
+    let ok = m.full(n) && (base || fullSwap);
     if (!m.full(n)) ok = safe(() => ownBlur(n.view.hash(), n.view.superview() || n.parent, n.view.frame(), innerShape(n), tile), false);
     if (!ok) return;
     change(n.view, "isHidden", "setHidden_", true);
@@ -312,8 +326,8 @@ function blurModule(root, tile, all, m) {
 
   const size = m.kind + " " + Math.round(m.w) + "x" + Math.round(m.h);
   const stats = " swapped=" + swapped + " hidden=" + plates + " base=" + (base ? 1 : 0) + " material=" + material;
-  if (swapped || plates || material) once("ok:" + size, "ok " + size + stats);
-  else once("bad:" + size, "no glass yet: " + size + stats + " effects=" + (effects.join(",") || "-") +
+  if (swapped || plates || base) once("ok:" + size, "ok " + size + stats);
+  else once("bad:" + size, "NO BLUR: " + size + stats + " effects=" + (effects.join(",") || "-") +
        " views: " + Array.from(new Set(all.map((n) => n.name))).join(","));
 }
 
@@ -336,13 +350,14 @@ function panel(root, tile) {
     const r = safe(() => view.layer().cornerRadius(), 0);
     return { r: r || (w / h >= 1.8 ? h / 2 : 32), pct: 50 };
   };
-  const targets = cards.length ? cards : all.slice(0, 1);
+  const media = all.some((n) => /MediaControls|NowPlaying/.test(n.name));
+  const targets = cards.length && !media ? cards : all.slice(0, 1);
   let covered = 0, swapped = 0, hiddenCount = 0;
   targets.forEach((n) => {
     if (safe(() => ownBlur(n.view.hash(), n.view, n.view.bounds(), shape(n.view, n.w, n.h), id), false)) covered++;
   });
   all.forEach((n, i) => {
-    if (STATE.test(n.name)) return;
+    if (STATE.test(n.name) || n.inButton) return;
     if (n.isEffect) {
       if (swapGlass(n.view, safe(() => n.view.effect(), null))) swapped++;
     } else if (i > 0 && PLATE.test(n.name) && !hasContent(all, i) && covered === targets.length) {
@@ -353,27 +368,36 @@ function panel(root, tile) {
   });
   once("panel:" + cards.length + ":" + Math.round(root.bounds()[3]), "panel cards=" + cards.length +
        " blur=" + covered + " swapped=" + swapped + " hidden=" + hiddenCount +
-       " views: " + Array.from(new Set(all.map((n) => n.name))).join(","));
+       (covered === targets.length ? "" : " views: " + Array.from(new Set(all.map((n) => n.name))).join(",")));
 }
 
 // ---------- scheduling: one queued pass per module, no repeated work ----------
 function entry(view) {
   const key = view.hash();
   let m = modules.get(key);
-  if (!m) { m = { view, queued: false, last: 0 }; modules.set(key, m); }
+  if (!m) { m = { view, queued: false, size: "" }; modules.set(key, m); }
   return m;
 }
 
-function queue(view, delay) {
+// force = false: walk only if the module was never done or changed its size.
+// So opening Control Center costs one bounds() call per prepared module.
+function queue(view, delay, force) {
   if (!active() || !view) return;
   const m = entry(view);
   if (m.queued) return;
+  const size = safe(() => String(view.bounds()), "");
+  if (!force && m.size === size) return;
   m.queued = true;
-  const wait = delay !== undefined ? delay : Math.max(0.01, 0.25 - (Date.now() - m.last) / 1000);
-  after(wait, () => {
+  after(delay || 0.01, () => {
     m.queued = false;
-    m.last = Date.now();
-    if (active()) safe(() => apply(m.view), null, "apply");
+    if (!active()) return;
+    safe(() => {
+      const b = m.view.bounds();
+      m.size = String(b);
+      apply(m.view);
+      // An expanded panel fills in after it has grown: one more pass.
+      if (b[2] > 200 && b[3] > 300) after(0.35, () => safe(() => apply(m.view), null, "panel"));
+    }, null, "apply");
   });
 }
 
@@ -387,14 +411,37 @@ function tileOf(view) {
   return null;
 }
 
-// Tile or anchor control that holds a view.
-function ownerOf(view) {
-  let v = view;
+// Tile or anchor control that holds a view; false inside a round button.
+function ownerOf(view, hash) {
+  if (owners.has(hash)) return owners.get(hash);
+  let v = view, found = null;
   for (let i = 0; v && i < 14; i++) {
-    if (isA(v, CONTAINER) || ANCHORS.some((a) => isA(v, a))) return tileOf(v) || v;
+    const name = nameOf(v, v.hash());
+    if (BUTTON.test(name)) { found = false; break; }
+    if (isA(v, CONTAINER)) { found = v; break; }
+    if (!found && ANCHORS.some((a) => isA(v, a))) found = v;
     v = safe(() => v.superview(), null);
   }
-  return null;
+  if (found !== null) owners.set(hash, found);
+  return found;
+}
+
+// A new glass renderer on a prepared module: hide it directly, no tree walk.
+function onGlass(view) {
+  if (view.isHidden()) return;
+  const owner = ownerOf(view, view.hash());
+  if (!owner) return;
+  const key = owner.hash();
+  if (blurs.has(key)) {
+    const all = viewsOf(view);
+    const b = view.bounds(), o = owner.bounds();
+    if (b[2] >= o[2] * 0.85 && b[3] >= o[3] * 0.85 && !hasContent(all, 0)) {
+      change(view, "isHidden", "setHidden_", true);
+      hidden.set(view.hash(), { view, tile: key });
+      return;
+    }
+  }
+  queue(owner, 0.01, true);
 }
 
 function discover() {
@@ -408,11 +455,19 @@ function discover() {
 
 const visible = (v) => safe(() => { const w = v.window(); return !!w && !w.isHidden(); }, true);
 
-// all: also hidden modules, so they are ready before Control Center opens.
+// all: every module, also hidden ones, so they are ready before the first swipe.
 function sweep(all) {
   if (!active()) return;
   let i = 0; // spread over several main-queue turns
-  discover().forEach((v) => { if (all || visible(v)) queue(v, 0.01 + 0.012 * i++); });
+  discover().forEach((v) => queue(v, 0.01 + 0.012 * i++, all));
+}
+
+// Safety net: one visible module per tick, never a burst.
+let turn = 0;
+function checkOne() {
+  if (!active()) return;
+  const list = discover().filter(visible);
+  if (list.length) queue(list[turn++ % list.length], 0.01, true);
 }
 
 let hooksInstalled = false;
@@ -436,16 +491,7 @@ function installHooks() {
     if (!cls(name)) return;
     hook(name, "layoutSubviews", (self, orig) => {
       orig();
-      if (!hooking() || !P.ios18Blur) return;
-      safe(() => {
-        if (self.isHidden()) return; // already handled: cheapest exit
-        const owner = ownerOf(self);
-        if (!owner) return;          // glass outside Control Center
-        const key = self.hash();
-        if (tried.has(key)) { queue(owner); return; } // debounced
-        tried.add(key);
-        apply(owner);                // first sight: at once
-      }, null, "glass hook");
+      if (hooking() && P.ios18Blur) safe(() => onGlass(self), null, "glass hook");
     });
   });
   if (cls("UIVisualEffectView")) {
@@ -463,7 +509,7 @@ function installHooks() {
     if (!safe(() => cls(LOOSE).instancesRespondToSelector_(sel), false)) return;
     hook(LOOSE, sel, (self, orig, value) => {
       orig(value);
-      if (hooking() && isA(self, LOOSE)) queue(tileOf(self) || self, 0.05);
+      if (hooking() && isA(self, LOOSE)) queue(tileOf(self) || self, 0.05, true);
     });
   });
 }
@@ -472,7 +518,7 @@ function refresh() {
   const before = P.ios18Blur;
   readPrefs();
   rollback(active() && P.ios18Blur);
-  tried.clear();
+  owners.clear();
   if (before !== P.ios18Blur) Object.keys(logged).forEach((k) => delete logged[k]);
   installHooks();
   sweep(true);
@@ -482,7 +528,11 @@ installHooks();
 once("start", "start: enabled=" + P.enabled + " ios18Blur=" + P.ios18Blur + " hook=" + P.hook +
      " large=" + P.largeRadius);
 sweep(true);
-let ticks = 0; // with hooks on, the timer is only a safety net (every 1.5 s)
-every(0.5, () => { if (!P.hook || ++ticks % 3 === 0) sweep(false); });
+// With hooks: one module every 2 s. Without: look for size changes twice a second.
+let ticks = 0;
+every(0.5, () => {
+  if (!P.hook) sweep(false);
+  if (++ticks % 4 === 0) { sweep(false); checkOne(); }
+});
 onPrefs(refresh);
 onSwitch((value) => { on = value; refresh(); });
