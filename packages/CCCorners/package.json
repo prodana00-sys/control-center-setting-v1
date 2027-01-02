@@ -1,9 +1,9 @@
 {
   "id": "com.example.cccorners",
   "name": "CC Corners",
-  "version": "0.4.2",
+  "version": "1.0.0",
   "author": "you",
-  "description": "Corner radius of Control Center modules, from square to circle. Class names not yet verified on a device.",
+  "description": "Control Center corner radius and iOS 18 style blur.",
   "section": "Control Center",
   "prefs": [
     {
@@ -65,12 +65,6 @@
       "title": "Set Liquid Glass shape",
       "kind": "switch",
       "default": true
-    },
-    {
-      "key": "masks",
-      "title": "Remove shape masks (risky)",
-      "kind": "switch",
-      "default": false
     },
     {
       "key": "ios18Blur",
