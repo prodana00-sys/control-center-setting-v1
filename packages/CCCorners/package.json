@@ -1,7 +1,7 @@
 {
   "id": "com.example.cccorners",
   "name": "CC Corners",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "author": "you",
   "description": "Control Center corner radius and iOS 18 style blur.",
   "section": "Control Center",
@@ -115,7 +115,7 @@
       "key": "debug",
       "title": "Debug log",
       "kind": "switch",
-      "default": true
+      "default": false
     }
   ]
 }
