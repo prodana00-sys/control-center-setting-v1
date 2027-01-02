@@ -226,11 +226,92 @@ function release(tile) {
 // It only adds its own view and never edits stock or other tweaks' backgrounds.
 // The window hides it together with Control Center, so closed or screen off costs nothing.
 const BG_STYLES = [16, 17, 18, 2]; // ultra thin / thin / regular (dark materials) / dark
-let backdrop = null;               // { view, win, style, dim }
+let backdrop = null;               // { view, win, style, dim, stock, tile, host, shown }
+let generation = 0;                // bumping it stops a running sampler
+let exactSource = false;           // true once the stock material reports its progress
 const wantBackdrop = () => active() && P.bgBlurEnabled;
 const bgStyle = () => BG_STYLES[Math.min(3, Math.max(0, Math.round(P.bgBlurStyle || 0)))];
 
+// ---------- swipe progress: only one property (alpha) changes per step ----------
+// alpha also scales the dimming, which lives in the blur's contentView.
+function setProgress(value) {
+  if (!backdrop) return;
+  let p = Math.min(1, Math.max(0, Number(value)));
+  if (p !== p) return;
+  if (p <= 0.001) p = 0; else if (p >= 0.985) p = 1;
+  if (p === backdrop.shown) return;
+  if (p !== 0 && p !== 1 && Math.abs(p - backdrop.shown) < 0.015) return;
+  backdrop.shown = p;
+  backdrop.view.setAlpha_(p);
+}
+
+// Fallback source: the combined opacity of the views between a module and our host.
+function fadeLayers(tile, host) {
+  const list = [], stop = host.hash();
+  for (let v = tile; v && list.length < 12 && v.hash() !== stop; v = v.superview()) list.push(v.layer());
+  return list;
+}
+
+// Runs only while the Control Center window is shown: fast while moving, slow when still.
+function sample() {
+  const mine = ++generation;
+  const layers = safe(() => fadeLayers(backdrop.tile, backdrop.host), [], "bg chain");
+  let last = -1, still = 0, zero = 0, steps = 0;
+  const step = () => {
+    if (mine !== generation || !backdrop || exactSource || !hooking() || ++steps > 1500) return;
+    safe(() => {
+      let p = layers.length ? 1 : NaN;
+      for (let i = 0; i < layers.length && p > 0.001; i++) {
+        const now = layers[i].presentationLayer() || layers[i];
+        p *= now.opacity();
+      }
+      // No usable value: show the blur fully, as in 1.1.0.
+      zero = p <= 0.001 ? zero + 1 : 0;
+      if (p !== p || zero > 15) p = 1;
+      else if (p > 0.001 && p < 0.985) once("bg:sampled", "ok background follows opacity");
+      still = Math.abs(p - last) < 0.015 ? still + 1 : 0;
+      last = p;
+      setProgress(p);
+      after(still > 8 ? 0.15 : 0.033, step);
+    }, null, "bg sample");
+  };
+  step();
+}
+
+function onWindowHidden(isHidden) {
+  generation++;
+  if (isHidden) { setProgress(0); return; } // never leave a layer over the screen
+  setProgress(0);
+  if (!exactSource) sample();
+}
+
+let progressHooked = false;
+function hookProgress() {
+  if (progressHooked || !P.hook) return;
+  progressHooked = true;
+  // UIWindow has its own setHidden:, so this is rare. [VERIFY] CC hides its window.
+  hook("UIWindow", "setHidden:", (self, orig, value) => {
+    orig(value);
+    if (backdrop && hooking() && self.hash() === backdrop.win)
+      safe(() => onWindowHidden(!!value), null, "bg window");
+  });
+  // [VERIFY] the stock background material is driven by its weighting (0..1).
+  if (safe(() => cls("MTMaterialView").instancesRespondToSelector_("setWeighting:"), false)) {
+    hook("MTMaterialView", "setWeighting:", (self, orig, value) => {
+      orig(value);
+      if (!backdrop || !backdrop.stock || !hooking() || self.hash() !== backdrop.stock) return;
+      // A constant 0 or 1 says nothing; an in-between value proves it is a progress.
+      if (!exactSource && value > 0.001 && value < 0.985) {
+        exactSource = true; generation++;
+        once("bg:weighting", "ok background follows weighting");
+      }
+      if (exactSource) safe(() => setProgress(value), null, "bg weighting");
+    });
+  }
+}
+
 function removeBackdrop() {
+  generation++;
   if (!backdrop) return;
   safe(() => backdrop.view.removeFromSuperview(), null, "bg remove");
   backdrop = null;
@@ -258,14 +339,14 @@ function backdropPlace(tile, win) {
     chain.push(v);
   }
   const size = win.bounds();
-  let place = { host: win, index: 0, above: "window" };
+  let place = { host: win, index: 0, above: "window", stock: null };
   for (let i = chain.length - 1; i > 0; i--) {
     const subs = chain[i].subviews() || [], child = chain[i - 1].hash();
     for (let j = 0; j < subs.length && subs[j].hash() !== child; j++) {
       const b = subs[j].bounds();
       if (/MaterialView/.test(nameOf(subs[j], subs[j].hash())) &&
           b[2] >= size[2] * 0.95 && b[3] >= size[3] * 0.95)
-        place = { host: chain[i], index: j + 1, above: nameOf(subs[j], subs[j].hash()) };
+        place = { host: chain[i], index: j + 1, above: nameOf(subs[j], subs[j].hash()), stock: subs[j].hash() };
     }
   }
   return place;
@@ -289,8 +370,10 @@ function ensureBackdrop(tile) {
     view.setFrame_(place.host.bounds());
     view.setAutoresizingMask_(18);
     place.host.insertSubview_atIndex_(view, place.index);
-    backdrop = { view, win: key, style: bgStyle(), dim: -1 };
+    backdrop = { view, win: key, style: bgStyle(), dim: -1,
+      stock: place.stock, tile, host: place.host, shown: 1 };
     paintBackdrop();
+    hookProgress();
     once("bg", "ok background above " + place.above + " in " + winName);
   }, null, "background");
 }
@@ -301,6 +384,9 @@ function syncBackdrop() {
   if (!backdrop) return;       // the sweep below creates it
   ours.add(safe(() => backdrop.view.hash(), 0));
   safe(paintBackdrop, null, "background paint");
+  generation++;
+  if (!P.hook) safe(() => setProgress(1), null, "bg reset"); // no hooks: plain on
+  else { hookProgress(); if (!exactSource) safe(() => { if (!backdrop.tile.window().isHidden()) sample(); }, null, "bg resume"); }
 }
 
 // ---------- one pass over one module (views only, no full layer walk) ----------
