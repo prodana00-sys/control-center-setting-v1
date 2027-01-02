@@ -1,6 +1,7 @@
 # CC Corners
 
 Control Center corner radius customization, iOS 18-style module blur, and optional background blur for `jinsb` (v1.6.0).
+Source: `https://prodana00-sys.github.io/control-center-setting-v1/repo.json`
 
 ## What It Does
 
