@@ -30,14 +30,14 @@ const logged = {};
 const glassSeen = new Map(); // renderer hash -> size already handled
 const stateSeen = new Map(); // view hash + selector -> last highlighted / selected value
 const KEYS = ["enabled", "radius", "capsuleRadius", "verticalRadius", "largeRadius",
-  "continuous", "clip", "glass", "ios18Blur", "material", "hook", "debug", "bgBlurEnabled", "bgBlurStyle", "bgDim"];
+  "continuous", "clip", "glass", "ios18Blur", "material", "debug", "bgBlurEnabled", "bgBlurStyle", "bgDim"];
 let P = {};
 let on = true;
 let writing = false; // true while we call setEffect_ ourselves
 
 // Switches may arrive as true/false or 1/0 (also as text).
 const SWITCHES = { enabled: true, continuous: true, clip: true, glass: true,
-  ios18Blur: false, hook: true, debug: false, bgBlurEnabled: false };
+  ios18Blur: false, debug: false, bgBlurEnabled: false };
 const SLIDERS = { radius: 100, capsuleRadius: 100, verticalRadius: 45, largeRadius: 40, material: 1,
   bgBlurStyle: 0, bgDim: 15 };
 function readPrefs() {
@@ -306,7 +306,8 @@ const PROBE_ONLY = ["setPresentationState:", "setTransitionProgress:", "setPrese
 let generation = 0;          // bumping it stops the sampler
 let running = null;          // ends the current measurement
 const progress = { exact: false, sampled: false, misses: 0 };
-const gone = () => progress.misses >= 3 && !progress.sampled; // stop spending calls
+const gone = () => progress.misses >= 3; // opens in a row without a usable value
+let mainController = 0, lastStop = 0;
 
 function setProgress(value) {
   if (!backdrop) return;
@@ -319,10 +320,18 @@ function setProgress(value) {
   backdrop.view.setAlpha_(p);
 }
 
-function stopSampling() { generation++; const end = running; running = null; if (end) end(); }
+function stopSampling() { generation++; const end = running; running = null; if (end) { lastStop = Date.now(); end(); } }
 
+// why: "open", "close" (controller), "window" (unhidden) or "gesture" (finger moving).
 function sample(why) {
-  if (!backdrop || progress.exact || gone()) return;
+  if (!backdrop) return;
+  const opening = why === "open" || why === "window";
+  if (why !== "gesture") backdrop.closed = false;
+  if (progress.exact || gone()) { // no reading: plain on and off with the signals
+    if (opening) setProgress(1);
+    else if (why === "close") setProgress(0);
+    return;
+  }
   stopSampling();
   const mine = ++generation;
   const layers = safe(() => {
@@ -330,12 +339,14 @@ function sample(why) {
     for (let v = backdrop.tile; v && list.length < 12 && v.hash() !== stop; v = v.superview()) list.push(v.layer());
     return list;
   }, [], "bg chain");
+  if (opening && !progress.sampled) setProgress(1); // nothing proven yet: do not leave it invisible
   let n = 0, last = -1, still = 0, between = false, low = 1, high = 0;
   running = () => {
-    if (between) progress.sampled = true; else progress.misses++;
-    once("bg:" + why + ":" + between, (between ? "ok background follows swipe (" : "background: NO swipe progress (") +
-         why + ") module opacity " + low.toFixed(2) + ".." + high.toFixed(2) + " in " + n + " samples" +
-         (between ? "" : "; layer stays static"));
+    if (between) { progress.sampled = true; progress.misses = 0; }
+    else if (n < 10) return; // cut short by the next signal: tells nothing
+    else if (opening && high <= 0.02) progress.misses++;
+    once("bg:" + why + ":" + between, "background " + (between ? "follows swipe (" : "no in-between value (") +
+         why + ") module opacity " + low.toFixed(2) + ".." + high.toFixed(2) + " in " + n + " samples");
   };
   const step = () => {
     if (mine !== generation || !backdrop || !hooking()) return;
@@ -346,18 +357,22 @@ function sample(why) {
       if (p !== p) return stopSampling();
       n++; low = Math.min(low, p); high = Math.max(high, p);
       if (p > 0.02 && p < 0.98) between = true;
-      if (between || progress.sampled) setProgress(p);
+      if (between || progress.sampled || why === "close") setProgress(p);
       still = Math.abs(p - last) < 0.015 ? still + 1 : 0;
       last = p;
-      // Settled at an end (also a cancelled swipe), or far too long: stop reading.
-      if ((still >= 15 && (p >= 0.98 || p <= 0.02)) || n >= 300) {
-        if (!between && !progress.sampled) setProgress(1);
-        return stopSampling();
-      }
+      // Closing and already invisible: done. Opening at 0: the animation may not have begun.
+      const done = p <= 0.02 ? why === "close" || n >= 60 : p >= 0.98 && still >= 15;
+      if (done || n >= 200) return stopSampling();
       after(still > 8 ? 0.1 : 0.033, step);
     }, null, "bg sample");
   };
   step();
+}
+
+// A finger is moving or the controller changed state: start reading unless already doing so.
+function wake() {
+  if (!backdrop || backdrop.closed || running || Date.now() - lastStop < 100) return;
+  sample("gesture");
 }
 
 // Once: hook a known progress method if the controller has it, and report what exists.
@@ -371,6 +386,22 @@ function probeController(controller) {
       const name = nameOf(vc, vc.hash());
       const has = PROGRESS_SELECTORS.concat(PROBE_ONLY).filter((sel) => vc.respondsToSelector_(sel));
       once("probe:" + name, "background probe " + name + ": " + (has.join(" ") || "no known progress method"));
+      if (name === "CCUIMainViewController") mainController = vc.hash();
+      // Both were reported by the probe on iOS 27. They only wake the reader; arguments pass unchanged.
+      if (has.indexOf("updatePresentationWithLocation:translation:velocity:") >= 0) {
+        hook(name, "updatePresentationWithLocation:translation:velocity:", (self, orig, ...args) => {
+          orig(...args);
+          if (hooking()) safe(wake, null, "bg gesture");
+        });
+      }
+      if (has.indexOf("setPresentationState:") >= 0) {
+        hook(name, "setPresentationState:", (self, orig, state) => {
+          orig(state);
+          if (!hooking()) return;
+          once("state:" + state, "background presentation state " + state);
+          safe(wake, null, "bg state");
+        });
+      }
       has.filter((sel) => PROGRESS_SELECTORS.indexOf(sel) >= 0).forEach((sel) => {
         hook(name, sel, (self, orig, value) => {
           orig(value);
@@ -389,24 +420,25 @@ function probeController(controller) {
 
 let transitionsHooked = false;
 function hookTransitions() {
-  if (transitionsHooked || !P.hook) return;
+  if (transitionsHooked) return;
   transitionsHooked = true;
   // Only the root controller of the Control Center window: paging and modules are ignored.
   [["viewWillAppear:", "open"], ["viewWillDisappear:", "close"]].forEach(([sel, why]) => {
     hook("UIViewController", sel, (self, orig, animated) => {
       orig(animated);
-      if (backdrop && backdrop.vc && hooking() && self.hash() === backdrop.vc)
-        safe(() => sample(why), null, "bg controller");
+      if (!backdrop || !hooking()) return;
+      const key = self.hash();
+      if (key === backdrop.vc || key === mainController) safe(() => sample(why), null, "bg controller");
     });
   });
   hook("UIWindow", "setHidden:", (self, orig, value) => {
     orig(value);
     if (!backdrop || !hooking() || self.hash() !== backdrop.win) return;
     safe(() => {
-      if (!value) { if (!running) sample("window"); return; }
+      if (!value) { backdrop.closed = false; if (!running) sample("window"); return; }
+      backdrop.closed = true;
       stopSampling();
-      // Closed: wait at 0 if progress works, else keep the plain static layer.
-      setProgress(progress.exact || progress.sampled ? 0 : 1);
+      setProgress(0); // closed: nothing may stay visible
     }, null, "bg window");
   });
 }
@@ -414,6 +446,7 @@ function hookTransitions() {
 function removeBackdrop() {
   stopSampling();
   if (!backdrop) return;
+  safe(() => backdrop.view.setAlpha_(0), null, "bg clear");
   safe(() => backdrop.view.removeFromSuperview(), null, "bg remove");
   backdrop = null;
 }
@@ -474,11 +507,11 @@ function ensureBackdrop(tile) {
     view.setAutoresizingMask_(18);
     place.host.insertSubview_atIndex_(view, place.index);
     const controller = safe(() => win.rootViewController(), null);
-    backdrop = { view, win: key, style: bgStyle(), dim: -1, shown: 1, tile, host: place.host,
+    backdrop = { view, win: key, style: bgStyle(), dim: -1, shown: 1, closed: false, tile, host: place.host,
       vc: safe(() => controller.hash(), 0) };
     paintBackdrop();
     hookTransitions();
-    if (P.hook) probeController(controller);
+    probeController(controller);
     once("bg", "ok background above " + place.above + " in " + winName);
   }, null, "background");
 }
@@ -490,8 +523,8 @@ function syncBackdrop() {
   ours.add(safe(() => backdrop.view.hash(), 0));
   safe(paintBackdrop, null, "background paint");
   stopSampling();
-  if (P.hook) hookTransitions();
-  safe(() => setProgress(1), null, "bg reset"); // settings are changed with CC closed or static
+  hookTransitions();
+  safe(() => setProgress(backdrop.closed ? 0 : 1), null, "bg reset");
 }
 
 // ---------- one pass over one module (views only, no full layer walk) ----------
@@ -666,7 +699,7 @@ function queue(view, delay, force) {
   const now = safe(() => view.bounds(), null);
   if (!now) return;
   // Expanding or collapsing: walk inside this very layout, so stock glass is never drawn.
-  if (P.hook && m.size && isBig(now) !== m.big) { if (!inPass) pass(m); return; }
+  if (m.size && isBig(now) !== m.big) { if (!inPass) pass(m); return; }
   if (m.queued) return;
   if (!force && m.size === sizeOf(now)) return;
   m.queued = true;
@@ -775,9 +808,9 @@ function sweep(all) {
 }
 
 let hooksInstalled = false;
-const hooking = () => active() && P.hook;
+const hooking = active; // hooks are built in, there is no switch for them
 function installHooks() {
-  if (hooksInstalled || !P.hook) return;
+  if (hooksInstalled) return;
   hooksInstalled = true;
   if (cls(CONTAINER)) {
     // isA: a hook on an inherited method may also see other views.
@@ -834,12 +867,13 @@ function installHooks() {
   });
 }
 
-// With hooks on, events do the work and the timer is a rare safety net.
+// Events do the work; the timer is a rare safety net.
 // jinsb itself rests timers while the display is off.
-let slowTimer = false, fastTimer = false;
+let timerStarted = false;
 function installTimer() {
-  if (P.hook && !slowTimer) { slowTimer = true; every(30, () => { if (P.hook) sweep(false); }); }
-  if (!P.hook && !fastTimer) { fastTimer = true; every(1, () => { if (!P.hook) sweep(false); }); }
+  if (timerStarted) return;
+  timerStarted = true;
+  every(30, () => sweep(false));
 }
 
 function refresh() {
@@ -847,7 +881,7 @@ function refresh() {
   readPrefs();
   rollback(active() && P.ios18Blur);
   owners.clear(); glassSeen.clear(); stateSeen.clear(); sliders.clear();
-  once("start", "start: debug on, hook=" + P.hook + " background=" + P.bgBlurEnabled);
+  once("start", "start: debug on, background=" + P.bgBlurEnabled);
   syncBackdrop();
   if (before !== P.ios18Blur) Object.keys(logged).forEach((k) => delete logged[k]);
   installHooks();
@@ -856,7 +890,7 @@ function refresh() {
 }
 
 installHooks();
-once("start", "start: enabled=" + P.enabled + " ios18Blur=" + P.ios18Blur + " hook=" + P.hook +
+once("start", "start: enabled=" + P.enabled + " ios18Blur=" + P.ios18Blur +
      " large=" + P.largeRadius);
 sweep(true);
 installTimer();
