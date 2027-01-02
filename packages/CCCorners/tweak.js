@@ -4,6 +4,8 @@
 
 const CONTAINER = "CCUIContentModuleContentContainerView"; // every module tile
 const LOOSE = "CCUIButtonModuleView";                      // controls outside a tile (and subclasses)
+const ANCHORS = [LOOSE, "FCUIActivityControl"];            // + rows of the focus menu
+const CARD = /ControlTemplate|ActivityControl|MenuItem|ButtonModule/; // cards of an expanded panel
 const STATE = /Highlight|Selected|Selection|Active/i;      // pressed / on layers
 const PLATE = /Glass|VisualEffectBackground/i;             // private glass renderers
 const CONTENT = /Label|ImageView|Button|Control|Slider|Package/i;
@@ -202,17 +204,25 @@ function release(tile) {
 }
 
 // ---------- one pass over one module (views only, no full layer walk) ----------
-function collect(view, depth, parentIsEffect, out) {
-  if (out.length >= 150 || depth > 12) return;
-  const hash = safe(() => view.hash(), null);
-  if (hash === null || ours.has(hash)) return;
-  const name = nameOf(view, hash);
-  const b = safe(() => view.bounds(), [0, 0, 0, 0]);
-  const isEffect = /VisualEffectView$/.test(name) || isA(view, "UIVisualEffectView");
-  const subs = safe(() => view.subviews(), []) || [];
-  out.push({ view, name, depth, isEffect, parentIsEffect, subs, w: b[2], h: b[3] });
-  subs.forEach((s) => collect(s, depth + 1, isEffect, out));
+// Walk LAYERS: UIKit keeps glass renderers that -subviews does not list.
+function collect(layer, depth, parent, out, steps) {
+  if (!layer || out.length >= 250 || depth > 14 || ++steps.n > 700) return;
+  const owner = safe(() => layer.delegate(), null);
+  let node = parent;
+  if (owner && isA(owner, "UIView")) {
+    const hash = safe(() => owner.hash(), null);
+    if (hash === null || ours.has(hash)) return;
+    const name = nameOf(owner, hash);
+    const b = safe(() => owner.bounds(), [0, 0, 0, 0]);
+    node = { view: owner, name, depth, w: b[2], h: b[3],
+             isEffect: /VisualEffectView$/.test(name) || isA(owner, "UIVisualEffectView"),
+             parentIsEffect: !!(parent && parent.isEffect), parent: parent && parent.view };
+    out.push(node);
+    depth++;
+  }
+  (safe(() => layer.sublayers(), []) || []).forEach((l) => collect(l, depth, node, out, steps));
 }
+const viewsOf = (root) => { const out = []; collect(root.layer(), 0, null, out, { n: 0 }); return out; };
 
 const hasContent = (all, i) => {
   for (let j = i + 1; j < all.length && all[j].depth > all[i].depth; j++)
@@ -226,9 +236,9 @@ function apply(root) {
   const w = b[2], h = b[3];
   if (!(w > 1 && h > 1)) return;
   const tile = root.hash();
-  if (w > 200 && h > 300) { release(tile); return; } // expanded module
-  const all = [];
-  collect(root, 0, false, all);
+  if (w > 200 && h > 300) { release(tile); panel(root, tile); return; } // expanded module
+  release("panel:" + tile);
+  const all = viewsOf(root);
   if (!all.length) return;
 
   const kind = kindOf(w, h), base = radiusFor(kind, w, h);
@@ -293,7 +303,7 @@ function blurModule(root, tile, all, m) {
   glassViews.forEach((n) => {
     // Never hide glass without something in its place.
     let ok = m.full(n) && (base || fullSwap || material > 0);
-    if (!m.full(n)) ok = safe(() => ownBlur(n.view.hash(), n.view.superview(), n.view.frame(), innerShape(n), tile), false);
+    if (!m.full(n)) ok = safe(() => ownBlur(n.view.hash(), n.view.superview() || n.parent, n.view.frame(), innerShape(n), tile), false);
     if (!ok) return;
     change(n.view, "isHidden", "setHidden_", true);
     hidden.set(n.view.hash(), { view: n.view, tile });
@@ -304,6 +314,45 @@ function blurModule(root, tile, all, m) {
   const stats = " swapped=" + swapped + " hidden=" + plates + " base=" + (base ? 1 : 0) + " material=" + material;
   if (swapped || plates || material) once("ok:" + size, "ok " + size + stats);
   else once("bad:" + size, "no glass yet: " + size + stats + " effects=" + (effects.join(",") || "-") +
+       " views: " + Array.from(new Set(all.map((n) => n.name))).join(","));
+}
+
+// Expanded module (network, focus, player): blur its cards, or the panel itself.
+// Shapes stay stock here, so inner circles are never touched.
+function panel(root, tile) {
+  if (!P.ios18Blur || !cls("UIBlurEffect") || !cls("UIVisualEffectView")) return;
+  const id = "panel:" + tile;
+  const all = viewsOf(root);
+  const cards = [];
+  let inside = Infinity;
+  all.forEach((n, i) => {
+    if (n.depth > inside) return;
+    inside = Infinity;
+    if (i > 0 && n.w >= 100 && n.h >= 55 && (CARD.test(n.name) || isA(n.view, "UIControl"))) {
+      cards.push(n); inside = n.depth;
+    }
+  });
+  const shape = (view, w, h) => {
+    const r = safe(() => view.layer().cornerRadius(), 0);
+    return { r: r || (w / h >= 1.8 ? h / 2 : 32), pct: 50 };
+  };
+  const targets = cards.length ? cards : all.slice(0, 1);
+  let covered = 0, swapped = 0, hiddenCount = 0;
+  targets.forEach((n) => {
+    if (safe(() => ownBlur(n.view.hash(), n.view, n.view.bounds(), shape(n.view, n.w, n.h), id), false)) covered++;
+  });
+  all.forEach((n, i) => {
+    if (STATE.test(n.name)) return;
+    if (n.isEffect) {
+      if (swapGlass(n.view, safe(() => n.view.effect(), null))) swapped++;
+    } else if (i > 0 && PLATE.test(n.name) && !hasContent(all, i) && covered === targets.length) {
+      change(n.view, "isHidden", "setHidden_", true);
+      hidden.set(n.view.hash(), { view: n.view, tile: id });
+      hiddenCount++;
+    }
+  });
+  once("panel:" + cards.length + ":" + Math.round(root.bounds()[3]), "panel cards=" + cards.length +
+       " blur=" + covered + " swapped=" + swapped + " hidden=" + hiddenCount +
        " views: " + Array.from(new Set(all.map((n) => n.name))).join(","));
 }
 
@@ -338,10 +387,22 @@ function tileOf(view) {
   return null;
 }
 
+// Tile or anchor control that holds a view.
+function ownerOf(view) {
+  let v = view;
+  for (let i = 0; v && i < 14; i++) {
+    if (isA(v, CONTAINER) || ANCHORS.some((a) => isA(v, a))) return tileOf(v) || v;
+    v = safe(() => v.superview(), null);
+  }
+  return null;
+}
+
 function discover() {
   const list = [];
   if (cls(CONTAINER)) (views(CONTAINER) || []).forEach((v) => list.push(v));
-  if (cls(LOOSE)) (views(LOOSE) || []).forEach((v) => { if (!tileOf(v)) list.push(v); });
+  ANCHORS.forEach((a) => {
+    if (cls(a)) (views(a) || []).forEach((v) => { if (!tileOf(v)) list.push(v); });
+  });
   return list;
 }
 
@@ -377,10 +438,13 @@ function installHooks() {
       orig();
       if (!hooking() || !P.ios18Blur) return;
       safe(() => {
+        if (self.isHidden()) return; // already handled: cheapest exit
+        const owner = ownerOf(self);
+        if (!owner) return;          // glass outside Control Center
         const key = self.hash();
-        if (tried.has(key)) return; // once per glass view; later changes are queued
-        const tile = tileOf(self);
-        if (tile) { tried.add(key); apply(tile); }
+        if (tried.has(key)) { queue(owner); return; } // debounced
+        tried.add(key);
+        apply(owner);                // first sight: at once
       }, null, "glass hook");
     });
   });
