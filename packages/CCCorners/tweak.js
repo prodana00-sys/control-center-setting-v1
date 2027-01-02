@@ -296,20 +296,95 @@ let backdrop = null;               // { view, win, style, dim }
 const wantBackdrop = () => active() && P.bgBlurEnabled;
 const bgStyle = () => BG_STYLES[Math.min(3, Math.max(0, Math.round(P.bgBlurStyle || 0)))];
 
-// Core Animation draws the fade by itself: one bridge burst per transition, nothing per frame.
-function fade(open) {
-  if (!backdrop || backdrop.open === open) return;
-  backdrop.open = open;
-  backdrop.view.setAlpha_(open ? 1 : 0);
+// Swipe progress. Only alpha changes (it also scales bgDim); nothing is recreated.
+// Source 1: a progress method of the CC controller, if this iOS has one. [VERIFY]
+// Source 2: module opacity, read ONLY while a transition runs.
+// With neither, the layer stays static: there is no timed fade.
+const PROGRESS_SELECTORS = ["revealWithProgress:", "setRevealPercentage:"]; // take one number
+const PROBE_ONLY = ["setPresentationState:", "setTransitionProgress:", "setPresentationProgress:",
+  "updatePresentationWithLocation:translation:velocity:"]; // only reported in the log
+let generation = 0;          // bumping it stops the sampler
+let running = null;          // ends the current measurement
+const progress = { exact: false, sampled: false, misses: 0 };
+const gone = () => progress.misses >= 3 && !progress.sampled; // stop spending calls
+
+function setProgress(value) {
+  if (!backdrop) return;
+  let p = Math.min(1, Math.max(0, Number(value)));
+  if (p !== p) return;
+  if (p <= 0.001) p = 0; else if (p >= 0.985) p = 1;
+  if (p === backdrop.shown) return;
+  if (p !== 0 && p !== 1 && Math.abs(p - backdrop.shown) < 0.015) return;
+  backdrop.shown = p;
+  backdrop.view.setAlpha_(p);
+}
+
+function stopSampling() { generation++; const end = running; running = null; if (end) end(); }
+
+function sample(why) {
+  if (!backdrop || progress.exact || gone()) return;
+  stopSampling();
+  const mine = ++generation;
+  const layers = safe(() => {
+    const list = [], stop = backdrop.host.hash();
+    for (let v = backdrop.tile; v && list.length < 12 && v.hash() !== stop; v = v.superview()) list.push(v.layer());
+    return list;
+  }, [], "bg chain");
+  let n = 0, last = -1, still = 0, between = false, low = 1, high = 0;
+  running = () => {
+    if (between) progress.sampled = true; else progress.misses++;
+    once("bg:" + why + ":" + between, (between ? "ok background follows swipe (" : "background: NO swipe progress (") +
+         why + ") module opacity " + low.toFixed(2) + ".." + high.toFixed(2) + " in " + n + " samples" +
+         (between ? "" : "; layer stays static"));
+  };
+  const step = () => {
+    if (mine !== generation || !backdrop || !hooking()) return;
+    safe(() => {
+      let p = layers.length ? 1 : NaN;
+      for (let i = 0; i < layers.length && p > 0.001; i++)
+        p *= (layers[i].presentationLayer() || layers[i]).opacity();
+      if (p !== p) return stopSampling();
+      n++; low = Math.min(low, p); high = Math.max(high, p);
+      if (p > 0.02 && p < 0.98) between = true;
+      if (between || progress.sampled) setProgress(p);
+      still = Math.abs(p - last) < 0.015 ? still + 1 : 0;
+      last = p;
+      // Settled at an end (also a cancelled swipe), or far too long: stop reading.
+      if ((still >= 15 && (p >= 0.98 || p <= 0.02)) || n >= 300) {
+        if (!between && !progress.sampled) setProgress(1);
+        return stopSampling();
+      }
+      after(still > 8 ? 0.1 : 0.033, step);
+    }, null, "bg sample");
+  };
+  step();
+}
+
+// Once: hook a known progress method if the controller has it, and report what exists.
+let probed = false;
+function probeController(controller) {
+  if (probed || !controller) return;
+  probed = true;
   safe(() => {
-    const a = cls("CABasicAnimation").animationWithKeyPath_("opacity");
-    const num = (v) => cls("NSNumber").numberWithDouble_(v);
-    a.setFromValue_(num(open ? 0 : 1));
-    a.setToValue_(num(open ? 1 : 0));
-    a.setDuration_(open ? 0.3 : 0.25);
-    backdrop.view.layer().addAnimation_forKey_(a, "cccorners.fade");
-  }, null, "bg fade");
-  once("bg:" + (open ? "in" : "out"), "ok background fade " + (open ? "in" : "out"));
+    const list = [controller].concat(controller.childViewControllers() || []);
+    list.forEach((vc) => {
+      const name = nameOf(vc, vc.hash());
+      const has = PROGRESS_SELECTORS.concat(PROBE_ONLY).filter((sel) => vc.respondsToSelector_(sel));
+      once("probe:" + name, "background probe " + name + ": " + (has.join(" ") || "no known progress method"));
+      has.filter((sel) => PROGRESS_SELECTORS.indexOf(sel) >= 0).forEach((sel) => {
+        hook(name, sel, (self, orig, value) => {
+          orig(value);
+          if (!backdrop || !hooking() || !(value >= 0 && value <= 1)) return;
+          if (!progress.exact && value > 0.02 && value < 0.98) {
+            progress.exact = true;
+            stopSampling();
+            once("bg:exact", "ok background follows swipe via " + name + " " + sel);
+          }
+          if (progress.exact) safe(() => setProgress(value), null, "bg progress");
+        });
+      });
+    });
+  }, null, "bg probe");
 }
 
 let transitionsHooked = false;
@@ -317,25 +392,27 @@ function hookTransitions() {
   if (transitionsHooked || !P.hook) return;
   transitionsHooked = true;
   // Only the root controller of the Control Center window: paging and modules are ignored.
-  [["viewWillAppear:", true], ["viewWillDisappear:", false]].forEach(([sel, open]) => {
+  [["viewWillAppear:", "open"], ["viewWillDisappear:", "close"]].forEach(([sel, why]) => {
     hook("UIViewController", sel, (self, orig, animated) => {
       orig(animated);
       if (backdrop && backdrop.vc && hooking() && self.hash() === backdrop.vc)
-        safe(() => fade(open), null, "bg controller");
+        safe(() => sample(why), null, "bg controller");
     });
   });
   hook("UIWindow", "setHidden:", (self, orig, value) => {
     orig(value);
     if (!backdrop || !hooking() || self.hash() !== backdrop.win) return;
     safe(() => {
-      if (!value) return fade(true);
-      backdrop.open = false;        // closed
-      backdrop.view.setAlpha_(1);   // if no open signal comes, it behaves as a static layer
+      if (!value) { if (!running) sample("window"); return; }
+      stopSampling();
+      // Closed: wait at 0 if progress works, else keep the plain static layer.
+      setProgress(progress.exact || progress.sampled ? 0 : 1);
     }, null, "bg window");
   });
 }
 
 function removeBackdrop() {
+  stopSampling();
   if (!backdrop) return;
   safe(() => backdrop.view.removeFromSuperview(), null, "bg remove");
   backdrop = null;
@@ -396,10 +473,12 @@ function ensureBackdrop(tile) {
     view.setFrame_(place.host.bounds());
     view.setAutoresizingMask_(18);
     place.host.insertSubview_atIndex_(view, place.index);
-    backdrop = { view, win: key, style: bgStyle(), dim: -1, open: false,
-      vc: safe(() => win.rootViewController().hash(), 0) };
+    const controller = safe(() => win.rootViewController(), null);
+    backdrop = { view, win: key, style: bgStyle(), dim: -1, shown: 1, tile, host: place.host,
+      vc: safe(() => controller.hash(), 0) };
     paintBackdrop();
     hookTransitions();
+    if (P.hook) probeController(controller);
     once("bg", "ok background above " + place.above + " in " + winName);
   }, null, "background");
 }
@@ -410,8 +489,9 @@ function syncBackdrop() {
   if (!backdrop) return;       // the sweep below creates it
   ours.add(safe(() => backdrop.view.hash(), 0));
   safe(paintBackdrop, null, "background paint");
+  stopSampling();
   if (P.hook) hookTransitions();
-  else safe(() => backdrop.view.setAlpha_(1), null, "bg reset");
+  safe(() => setProgress(1), null, "bg reset"); // settings are changed with CC closed or static
 }
 
 // ---------- one pass over one module (views only, no full layer walk) ----------
