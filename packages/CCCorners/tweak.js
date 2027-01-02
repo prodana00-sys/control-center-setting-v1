@@ -51,9 +51,9 @@ function readPrefs() {
 readPrefs();
 const active = () => on && !!P.enabled;
 
-// err: and NO BLUR are always logged once; ok / panel lines only with Debug log on.
+// Every line is printed once, and only with Debug log on.
 function once(key, text) {
-  if (logged[key] || (!P.debug && !/^(err|bad|noblur)/.test(key))) return;
+  if (logged[key] || !P.debug) return;
   logged[key] = true;
   log(text);
 }
@@ -132,6 +132,32 @@ function roundView(view, x) {
       if (undo.has(key)) undo.get(key).r = x.r;
     }, null, "glass shape");
   }
+}
+
+// Sliders: no step between the fill and the tile. Heights differ, radius and curve must not.
+function roundSlider(all, w, h, x) {
+  const shape = (layer, whole) => safe(() => {
+    // A partial layer (the fill) is changed only if it rounds itself; flat tops stay flat.
+    if (whole || layer.cornerRadius() > 0) {
+      change(layer, "cornerCurve", "setCornerCurve_", curveFor(x.pct));
+      change(layer, "cornerRadius", "setCornerRadius_", x.r);
+    }
+    if (whole) change(layer, "masksToBounds", "setMasksToBounds_", true);
+    const mask = layer.mask(); // reshaped, never removed
+    if (mask && whole) {
+      change(mask, "cornerCurve", "setCornerCurve_", curveFor(x.pct));
+      change(mask, "cornerRadius", "setCornerRadius_", x.r);
+    }
+  });
+  all.forEach((n) => {
+    if (n.w < w * 0.85 || n.w > w * 1.15 || ours.has(safe(() => n.view.hash(), 0))) return;
+    const layer = n.view.layer();
+    shape(layer, n.h >= h * 0.85);
+    (safe(() => layer.sublayers(), []) || []).forEach((l) => safe(() => {
+      const b = l.bounds();
+      if (!l.delegate() && b[2] >= w * 0.85) shape(l, b[3] >= h * 0.85);
+    }));
+  });
 }
 
 // ---------- blur ----------
@@ -219,6 +245,7 @@ function release(tile) {
     const id = key + ":setHidden_", u = undo.get(id);
     if (u) safe(() => { e.view.setHidden_(u.value); undo.delete(id); }, null, "release glass");
     hidden.delete(key);
+    glassSeen.delete(key); // its next layout must be looked at again
   });
 }
 
@@ -226,92 +253,11 @@ function release(tile) {
 // It only adds its own view and never edits stock or other tweaks' backgrounds.
 // The window hides it together with Control Center, so closed or screen off costs nothing.
 const BG_STYLES = [16, 17, 18, 2]; // ultra thin / thin / regular (dark materials) / dark
-let backdrop = null;               // { view, win, style, dim, stock, tile, host, shown }
-let generation = 0;                // bumping it stops a running sampler
-let exactSource = false;           // true once the stock material reports its progress
+let backdrop = null;               // { view, win, style, dim }
 const wantBackdrop = () => active() && P.bgBlurEnabled;
 const bgStyle = () => BG_STYLES[Math.min(3, Math.max(0, Math.round(P.bgBlurStyle || 0)))];
 
-// ---------- swipe progress: only one property (alpha) changes per step ----------
-// alpha also scales the dimming, which lives in the blur's contentView.
-function setProgress(value) {
-  if (!backdrop) return;
-  let p = Math.min(1, Math.max(0, Number(value)));
-  if (p !== p) return;
-  if (p <= 0.001) p = 0; else if (p >= 0.985) p = 1;
-  if (p === backdrop.shown) return;
-  if (p !== 0 && p !== 1 && Math.abs(p - backdrop.shown) < 0.015) return;
-  backdrop.shown = p;
-  backdrop.view.setAlpha_(p);
-}
-
-// Fallback source: the combined opacity of the views between a module and our host.
-function fadeLayers(tile, host) {
-  const list = [], stop = host.hash();
-  for (let v = tile; v && list.length < 12 && v.hash() !== stop; v = v.superview()) list.push(v.layer());
-  return list;
-}
-
-// Runs only while the Control Center window is shown: fast while moving, slow when still.
-function sample() {
-  const mine = ++generation;
-  const layers = safe(() => fadeLayers(backdrop.tile, backdrop.host), [], "bg chain");
-  let last = -1, still = 0, zero = 0, steps = 0;
-  const step = () => {
-    if (mine !== generation || !backdrop || exactSource || !hooking() || ++steps > 1500) return;
-    safe(() => {
-      let p = layers.length ? 1 : NaN;
-      for (let i = 0; i < layers.length && p > 0.001; i++) {
-        const now = layers[i].presentationLayer() || layers[i];
-        p *= now.opacity();
-      }
-      // No usable value: show the blur fully, as in 1.1.0.
-      zero = p <= 0.001 ? zero + 1 : 0;
-      if (p !== p || zero > 15) p = 1;
-      else if (p > 0.001 && p < 0.985) once("bg:sampled", "ok background follows opacity");
-      still = Math.abs(p - last) < 0.015 ? still + 1 : 0;
-      last = p;
-      setProgress(p);
-      after(still > 8 ? 0.15 : 0.033, step);
-    }, null, "bg sample");
-  };
-  step();
-}
-
-function onWindowHidden(isHidden) {
-  generation++;
-  if (isHidden) { setProgress(0); return; } // never leave a layer over the screen
-  setProgress(0);
-  if (!exactSource) sample();
-}
-
-let progressHooked = false;
-function hookProgress() {
-  if (progressHooked || !P.hook) return;
-  progressHooked = true;
-  // UIWindow has its own setHidden:, so this is rare. [VERIFY] CC hides its window.
-  hook("UIWindow", "setHidden:", (self, orig, value) => {
-    orig(value);
-    if (backdrop && hooking() && self.hash() === backdrop.win)
-      safe(() => onWindowHidden(!!value), null, "bg window");
-  });
-  // [VERIFY] the stock background material is driven by its weighting (0..1).
-  if (safe(() => cls("MTMaterialView").instancesRespondToSelector_("setWeighting:"), false)) {
-    hook("MTMaterialView", "setWeighting:", (self, orig, value) => {
-      orig(value);
-      if (!backdrop || !backdrop.stock || !hooking() || self.hash() !== backdrop.stock) return;
-      // A constant 0 or 1 says nothing; an in-between value proves it is a progress.
-      if (!exactSource && value > 0.001 && value < 0.985) {
-        exactSource = true; generation++;
-        once("bg:weighting", "ok background follows weighting");
-      }
-      if (exactSource) safe(() => setProgress(value), null, "bg weighting");
-    });
-  }
-}
-
 function removeBackdrop() {
-  generation++;
   if (!backdrop) return;
   safe(() => backdrop.view.removeFromSuperview(), null, "bg remove");
   backdrop = null;
@@ -339,14 +285,14 @@ function backdropPlace(tile, win) {
     chain.push(v);
   }
   const size = win.bounds();
-  let place = { host: win, index: 0, above: "window", stock: null };
+  let place = { host: win, index: 0, above: "window" };
   for (let i = chain.length - 1; i > 0; i--) {
     const subs = chain[i].subviews() || [], child = chain[i - 1].hash();
     for (let j = 0; j < subs.length && subs[j].hash() !== child; j++) {
       const b = subs[j].bounds();
       if (/MaterialView/.test(nameOf(subs[j], subs[j].hash())) &&
           b[2] >= size[2] * 0.95 && b[3] >= size[3] * 0.95)
-        place = { host: chain[i], index: j + 1, above: nameOf(subs[j], subs[j].hash()), stock: subs[j].hash() };
+        place = { host: chain[i], index: j + 1, above: nameOf(subs[j], subs[j].hash()) };
     }
   }
   return place;
@@ -359,6 +305,8 @@ function ensureBackdrop(tile) {
     if (!win) return;
     const key = win.hash();
     if (backdrop && backdrop.win === key && backdrop.view.superview()) return; // usual exit
+    // A layer that is alive in an open Control Center stays where it is.
+    if (backdrop && safe(() => backdrop.view.window(), null)) return;
     const winName = nameOf(win, key);
     // Never blur a window that might be the whole screen's.
     if (!/ControlCenter/i.test(winName)) { once("err:bgwin", "err: background: unexpected window " + winName); return; }
@@ -370,10 +318,8 @@ function ensureBackdrop(tile) {
     view.setFrame_(place.host.bounds());
     view.setAutoresizingMask_(18);
     place.host.insertSubview_atIndex_(view, place.index);
-    backdrop = { view, win: key, style: bgStyle(), dim: -1,
-      stock: place.stock, tile, host: place.host, shown: 1 };
+    backdrop = { view, win: key, style: bgStyle(), dim: -1 };
     paintBackdrop();
-    hookProgress();
     once("bg", "ok background above " + place.above + " in " + winName);
   }, null, "background");
 }
@@ -384,9 +330,6 @@ function syncBackdrop() {
   if (!backdrop) return;       // the sweep below creates it
   ours.add(safe(() => backdrop.view.hash(), 0));
   safe(paintBackdrop, null, "background paint");
-  generation++;
-  if (!P.hook) safe(() => setProgress(1), null, "bg reset"); // no hooks: plain on
-  else { hookProgress(); if (!exactSource) safe(() => { if (!backdrop.tile.window().isHidden()) sample(); }, null, "bg resume"); }
 }
 
 // ---------- one pass over one module (views only, no full layer walk) ----------
@@ -449,6 +392,7 @@ function apply(root) {
     }
   });
 
+  if (kind === "slider") roundSlider(all, w, h, base);
   if (P.ios18Blur) blurModule(root, tile, all, { w, h, kind, base, player, full, small });
 }
 
@@ -548,33 +492,42 @@ function panel(root, tile) {
 // ---------- scheduling: one queued pass per module, no repeated work ----------
 const sizeOf = (b) => Math.round(b[2]) + "x" + Math.round(b[3]);
 const GAP = 300; // ms between two walks of the same module
+const isBig = (b) => b[2] > 200 && b[3] > 300; // expanded module
+let inPass = false;
 
 // force = false: walk only a new module or one that changed its size.
 function queue(view, delay, force) {
   if (!active() || !view) return;
   const key = view.hash();
   let m = modules.get(key);
-  if (!m) { m = { view, queued: false, late: false, size: "", last: 0 }; modules.set(key, m); }
+  if (!m) { m = { view, queued: false, late: false, size: "", last: 0, big: false }; modules.set(key, m); }
+  const now = safe(() => view.bounds(), null);
+  if (!now) return;
+  // Expanding or collapsing: walk inside this very layout, so stock glass is never drawn.
+  if (P.hook && m.size && isBig(now) !== m.big) { if (!inPass) pass(m); return; }
   if (m.queued) return;
-  if (!force && m.size === safe(() => sizeOf(view.bounds()), "")) return;
+  if (!force && m.size === sizeOf(now)) return;
   m.queued = true;
   // A stretching slider or a growing panel gets one walk per GAP, not one per frame.
   const wait = Math.max(delay || 0.01, (GAP - (Date.now() - m.last)) / 1000);
-  after(wait, () => {
-    m.queued = false;
-    if (!active()) return;
-    safe(() => {
-      const b = m.view.bounds();
-      m.size = sizeOf(b);
-      m.last = Date.now();
-      apply(m.view);
-      // An expanded panel fills in after it has grown: one more pass.
-      if (b[2] > 200 && b[3] > 300 && !m.late) {
-        m.late = true;
-        after(0.35, () => { m.late = false; if (active()) safe(() => apply(m.view), null, "panel"); });
-      }
-    }, null, "apply");
-  });
+  after(wait, () => { m.queued = false; if (active()) pass(m); });
+}
+
+function pass(m) {
+  inPass = true;
+  safe(() => {
+    const b = m.view.bounds();
+    m.size = sizeOf(b);
+    m.big = isBig(b);
+    m.last = Date.now();
+    apply(m.view);
+    // An expanded panel fills in after it has grown: one more pass.
+    if (m.big && !m.late) {
+      m.late = true;
+      after(0.35, () => { m.late = false; if (active()) safe(() => apply(m.view), null, "panel"); });
+    }
+  }, null, "apply");
+  inPass = false;
 }
 
 // Tile or anchor control that holds a view; false inside a round button, null outside.
@@ -598,6 +551,23 @@ function ownerOf(view, hash) {
   return found;
 }
 
+// Glass appearing in an expanded panel: replace it now, before it is drawn.
+// Only the renderer's own small subtree is read; the panel pass follows.
+function hideInPanel(view, key, owner, b, o) {
+  if (!cls("UIBlurEffect") || !cls("UIVisualEffectView") || hasContent(viewsOf(view), 0)) return;
+  const tile = owner.hash(), id = "panel:" + tile;
+  // A card-sized shape gets its blur at once. A panel-wide one is covered by panel().
+  if (b[2] < o[2] * 0.85 && b[2] >= 100 && b[3] >= 55) {
+    const host = view.superview();
+    if (!host) return;
+    const r = view.layer().cornerRadius() || (b[2] / b[3] >= 1.8 ? b[3] / 2 : 32);
+    if (!ownBlur(host.hash(), host, view.frame(), { r, pct: 50 }, id)) return;
+  }
+  change(view, "isHidden", "setHidden_", true);
+  hidden.set(key, { view, tile: id });
+  queue(owner, 0.01, true);
+}
+
 // A glass renderer laid out. Cheapest exits first.
 function onGlass(view) {
   if (view.isHidden()) return;
@@ -607,11 +577,13 @@ function onGlass(view) {
   const owner = ownerOf(view, key);
   if (!owner) return;
   const b = view.bounds(), size = sizeOf(b);
+  if (!(b[2] > 1 && b[3] > 1)) return;
+  const o = owner.bounds();
+  if (isBig(o)) { hideInPanel(view, key, owner, b, o); return; }
   if (glassSeen.get(key) === size) return; // already decided for this size
   glassSeen.set(key, size);
   const tile = owner.hash();
   if (blurs.has(tile)) { // prepared module: hide directly, no module walk
-    const o = owner.bounds();
     if (b[2] >= o[2] * 0.85 && b[3] >= o[3] * 0.85 && !hasContent(viewsOf(view), 0)) {
       change(view, "isHidden", "setHidden_", true);
       hidden.set(key, { view, tile });
