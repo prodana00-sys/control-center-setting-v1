@@ -53,7 +53,7 @@ const active = () => on && !!P.enabled;
 
 // Every line is printed once, and only with Debug log on.
 function once(key, text) {
-  if (logged[key]) return;
+  if (!P.debug || logged[key]) return;
   const d = pref("debug"); // the switch as it is now
   if (!(d === true || d === 1 || d === "1" || d === "true")) return;
   logged[key] = true;
@@ -139,6 +139,7 @@ function roundView(view, x) {
 // Sliders: one shape only. Full-height layers get the tile's radius; the partial fill is
 // square and the tile clips it, so its bottom edge cannot differ at any value.
 const sliders = new Map(); // slider view hash -> { items, x, height }
+const inSlider = new Map(); // content view hash -> the slider's cache
 
 function setConfig(view, r) {
   if (!P.glass) return;
@@ -159,10 +160,9 @@ function sliderItems(all, w) {
   const items = [];
   all.forEach((n) => {
     if (n.w < w * 0.85 || n.w > w * 1.15 || ours.has(safe(() => n.view.hash(), 0))) return;
-    const layer = n.view.layer();
-    items.push({ view: n.view, layer, name: n.name });
-    (safe(() => layer.sublayers(), []) || []).forEach((l) => safe(() => {
-      if (!l.delegate() && l.bounds()[2] >= w * 0.85) items.push({ view: null, layer: l, name: "layer" });
+    items.push({ view: n.view, layer: n.layer, name: n.name });
+    n.plain.forEach((l) => safe(() => {
+      if (l.bounds()[2] >= w * 0.85) items.push({ view: null, layer: l, name: "layer" });
     }));
   });
   return items;
@@ -172,6 +172,13 @@ function shapeSlider(items, height, x) {
   items.forEach((it) => safe(() => {
     const full = it.layer.bounds()[3] >= height * 0.98;
     const r = full ? x.r : 0;
+    // Still as we left it? Then only read.
+    if (it.full === full && it.r === r && it.layer.cornerRadius() === r &&
+        it.layer.cornerCurve() === curveFor(x.pct) && (!full || it.layer.masksToBounds())) {
+      const m = full && it.layer.mask();
+      if (!m || m.cornerRadius() === r) return;
+    }
+    it.full = full; it.r = r;
     change(it.layer, "cornerCurve", "setCornerCurve_", curveFor(x.pct));
     change(it.layer, "cornerRadius", "setCornerRadius_", r);
     if (full) change(it.layer, "masksToBounds", "setMasksToBounds_", true);
@@ -190,11 +197,12 @@ function onSliderLayout(view) {
   const key = view.hash();
   const b = view.bounds(), w = b[2], h = b[3];
   if (!(w > 1 && h / w >= 1.6)) return; // vertical CC sliders only
-  let c = sliders.get(key);
+  let c = sliders.get(key) || inSlider.get(key);
   if (!c || c.height !== h) {
     c = { items: sliderItems(viewsOf(view), w), height: h, x: radiusFor("slider", w, h) };
     sliders.set(key, c);
-    once("slider", "ok slider layers: " + c.items.map((i) => i.name).join(","));
+    c.items.forEach((it) => { if (it.view) inSlider.set(it.view.hash(), c); });
+    if (P.debug) once("slider", "ok slider layers: " + c.items.map((i) => i.name).join(","));
   }
   shapeSlider(c.items, c.height, c.x);
 }
@@ -322,6 +330,7 @@ function setProgress(value) {
 
 function stopSampling() { generation++; const end = running; running = null; if (end) { lastStop = Date.now(); end(); } }
 
+const STEP_MOVING = 0.07, STEP_STILL = 0.15; // seconds between reads
 // why: "open", "close" (controller), "window" (unhidden) or "gesture" (finger moving).
 function sample(why) {
   if (!backdrop) return;
@@ -334,18 +343,20 @@ function sample(why) {
   }
   stopSampling();
   const mine = ++generation;
-  const layers = safe(() => {
+  if (opening) backdrop.chain = null; // a close or a gesture reuses the opening's chain
+  const layers = backdrop.chain || safe(() => {
     const list = [], stop = backdrop.host.hash();
     for (let v = backdrop.tile; v && list.length < 12 && v.hash() !== stop; v = v.superview()) list.push(v.layer());
     return list;
   }, [], "bg chain");
+  backdrop.chain = layers.length ? layers : null;
   if (opening && !progress.sampled) setProgress(1); // nothing proven yet: do not leave it invisible
-  let n = 0, last = -1, still = 0, between = false, low = 1, high = 0;
+  let n = 0, last = -1, still = 0, time = 0, between = false, low = 1, high = 0;
   running = () => {
     if (between) { progress.sampled = true; progress.misses = 0; }
-    else if (n < 10) return; // cut short by the next signal: tells nothing
+    else if (n < 5) return; // cut short by the next signal: tells nothing
     else if (opening && high <= 0.02) progress.misses++;
-    once("bg:" + why + ":" + between, "background " + (between ? "follows swipe (" : "no in-between value (") +
+    if (P.debug) once("bg:" + why + ":" + between, "background " + (between ? "follows swipe (" : "no in-between value (") +
          why + ") module opacity " + low.toFixed(2) + ".." + high.toFixed(2) + " in " + n + " samples");
   };
   const step = () => {
@@ -358,12 +369,15 @@ function sample(why) {
       n++; low = Math.min(low, p); high = Math.max(high, p);
       if (p > 0.02 && p < 0.98) between = true;
       if (between || progress.sampled || why === "close") setProgress(p);
-      still = Math.abs(p - last) < 0.015 ? still + 1 : 0;
+      const same = Math.abs(p - last) < 0.015;
+      still = same ? still + 1 : 0;
       last = p;
       // Closing and already invisible: done. Opening at 0: the animation may not have begun.
-      const done = p <= 0.02 ? why === "close" || n >= 60 : p >= 0.98 && still >= 15;
-      if (done || n >= 200) return stopSampling();
-      after(still > 8 ? 0.1 : 0.033, step);
+      const done = p <= 0.02 ? why === "close" || time >= 4 : p >= 0.98 && still >= 5;
+      if (done || time >= 12) return stopSampling();
+      const wait = still >= 3 ? STEP_STILL : STEP_MOVING;
+      time += wait;
+      after(wait, step);
     }, null, "bg sample");
   };
   step();
@@ -398,7 +412,7 @@ function probeController(controller) {
         hook(name, "setPresentationState:", (self, orig, state) => {
           orig(state);
           if (!hooking()) return;
-          once("state:" + state, "background presentation state " + state);
+          if (P.debug) once("state:" + state, "background presentation state " + state);
           safe(wake, null, "bg state");
         });
       }
@@ -529,10 +543,11 @@ function syncBackdrop() {
 
 // ---------- one pass over one module (views only, no full layer walk) ----------
 // Walk LAYERS: UIKit keeps glass renderers that -subviews does not list.
-function collect(layer, depth, parent, out, steps) {
+function collect(layer, depth, parent, out, steps, above) {
   if (!layer || out.length >= 250 || depth > 14 || ++steps.n > 700) return;
   const owner = safe(() => layer.delegate(), null);
-  let node = parent;
+  let node = parent, own = null;
+  if (!owner && above) above.plain.push(layer); // a sublayer without a view
   if (owner && isA(owner, "UIView")) {
     const hash = safe(() => owner.hash(), null);
     if (hash === null || ours.has(hash)) return;
@@ -541,11 +556,12 @@ function collect(layer, depth, parent, out, steps) {
     node = { view: owner, name, depth, w: b[2], h: b[3],
              isEffect: /VisualEffectView$/.test(name) || isA(owner, "UIVisualEffectView"),
              parentIsEffect: !!(parent && parent.isEffect), parent: parent && parent.view,
-             inButton: !!(parent && parent.inButton) || BUTTON.test(name) };
+             inButton: !!(parent && parent.inButton) || BUTTON.test(name), layer, plain: [] };
+    own = node;
     out.push(node);
     depth++;
   }
-  (safe(() => layer.sublayers(), []) || []).forEach((l) => collect(l, depth, node, out, steps));
+  (safe(() => layer.sublayers(), []) || []).forEach((l) => collect(l, depth, node, out, steps, own));
 }
 const viewsOf = (root) => { const out = []; collect(root.layer(), 0, null, out, { n: 0 }); return out; };
 
@@ -578,16 +594,16 @@ function apply(root) {
   all.forEach((n) => {
     if (full(n)) {
       roundView(n.view, base);
-      (safe(() => n.view.layer().sublayers(), []) || []).forEach((l) => safe(() => {
+      n.plain.forEach((l) => safe(() => {
         const s = l.bounds();
-        if (!l.delegate() && s[2] >= w * 0.85 && s[3] >= h * 0.85) roundLayer(l, base);
+        if (s[2] >= w * 0.85 && s[3] >= h * 0.85) roundLayer(l, base);
       }));
     } else if (!player && small(n) && /Button|Toggle/i.test(n.name)) {
       roundView(n.view, radiusFor("button", n.w, n.h));
     }
   });
 
-  if (kind === "slider") { sliders.clear(); shapeSlider(sliderItems(all, w), h, base); }
+  if (kind === "slider") { sliders.clear(); inSlider.clear(); shapeSlider(sliderItems(all, w), h, base); }
   if (P.ios18Blur) blurModule(root, tile, all, { w, h, kind, base, player, full, small });
 }
 
@@ -637,11 +653,13 @@ function blurModule(root, tile, all, m) {
     plates++;
   });
 
-  const size = m.kind + " " + Math.round(m.w) + "x" + Math.round(m.h);
-  const stats = " swapped=" + swapped + " hidden=" + plates + " base=" + (base ? 1 : 0) + " material=" + material;
-  if (swapped || plates || base) once("ok:" + size, "ok " + size + stats);
-  else once("bad:" + size, "NO BLUR: " + size + stats + " effects=" + (effects.join(",") || "-") +
-       " views: " + Array.from(new Set(all.map((n) => n.name))).join(","));
+  if (P.debug) {
+    const size = m.kind + " " + Math.round(m.w) + "x" + Math.round(m.h);
+    const stats = " swapped=" + swapped + " hidden=" + plates + " base=" + (base ? 1 : 0) + " material=" + material;
+    if (swapped || plates || base) once("ok:" + size, "ok " + size + stats);
+    else once("bad:" + size, "NO BLUR: " + size + stats + " effects=" + (effects.join(",") || "-") +
+         " views: " + Array.from(new Set(all.map((n) => n.name))).join(","));
+  }
 }
 
 // Expanded module (network, focus, player): blur its cards, or the panel itself.
@@ -679,9 +697,11 @@ function panel(root, tile) {
       hiddenCount++;
     }
   });
-  once("panel:" + cards.length + ":" + Math.round(root.bounds()[3]), "panel cards=" + cards.length +
-       " blur=" + covered + " swapped=" + swapped + " hidden=" + hiddenCount +
-       (covered === targets.length ? "" : " views: " + Array.from(new Set(all.map((n) => n.name))).join(",")));
+  if (P.debug) {
+    once("panel:" + cards.length + ":" + Math.round(root.bounds()[3]), "panel cards=" + cards.length +
+         " blur=" + covered + " swapped=" + swapped + " hidden=" + hiddenCount +
+         (covered === targets.length ? "" : " views: " + Array.from(new Set(all.map((n) => n.name))).join(",")));
+  }
 }
 
 // ---------- scheduling: one queued pass per module, no repeated work ----------
@@ -691,9 +711,9 @@ const isBig = (b) => b[2] > 200 && b[3] > 300; // expanded module
 let inPass = false;
 
 // force = false: walk only a new module or one that changed its size.
-function queue(view, delay, force) {
+function queue(view, delay, force, key) {
   if (!active() || !view) return;
-  const key = view.hash();
+  if (key === undefined) key = view.hash();
   let m = modules.get(key);
   if (!m) { m = { view, queued: false, late: false, size: "", last: 0, big: false }; modules.set(key, m); }
   const now = safe(() => view.bounds(), null);
@@ -731,8 +751,13 @@ function ownerOf(view, hash) {
   const hit = owners.get(hash);
   if (hit && (hit.owner !== null || Date.now() < hit.until)) return hit.owner;
   let v = view, top = view, found = null;
+  const passed = [];
   for (let i = 0; v && i < 14; i++) {
-    const name = nameOf(v, v.hash());
+    const h = i ? v.hash() : hash;
+    const seen = i && owners.get(h);
+    if (seen && seen.owner === null && Date.now() < seen.until) { top = null; break; }
+    passed.push(h);
+    const name = nameOf(v, h);
     if (BUTTON.test(name)) { found = false; break; }
     if (isA(v, CONTAINER)) { found = v; break; }
     if (!found && ANCHORS.some((a) => isA(v, a))) found = v;
@@ -740,9 +765,11 @@ function ownerOf(view, hash) {
     v = safe(() => v.superview(), null);
   }
   // Not yet in a window: ask again next time.
-  if (found === null && !isA(top, "UIWindow")) return null;
+  if (found === null && top && !isA(top, "UIWindow")) return null;
   if (owners.size > 1500) owners.clear();
-  owners.set(hash, { owner: found, until: Date.now() + 30000 });
+  const entry = { owner: found, until: Date.now() + 30000 };
+  owners.set(hash, entry);
+  if (found === null) passed.forEach((h) => owners.set(h, entry));
   return found;
 }
 
@@ -816,14 +843,18 @@ function installHooks() {
     // isA: a hook on an inherited method may also see other views.
     hook(CONTAINER, "didMoveToWindow", (self, orig) => {
       orig();
-      if (hooking() && (modules.has(self.hash()) || isA(self, CONTAINER))) {
+      if (!hooking()) return;
+      const key = self.hash();
+      if (modules.has(key) || isA(self, CONTAINER)) {
         ensureBackdrop(self); // cheap when already there; returns at once if switched off
-        queue(self, 0.01);
+        queue(self, 0.01, false, key);
       }
     });
     hook(CONTAINER, "layoutSubviews", (self, orig) => {
       orig();
-      if (hooking() && (modules.has(self.hash()) || isA(self, CONTAINER))) queue(self);
+      if (!hooking()) return;
+      const key = self.hash();
+      if (modules.has(key) || isA(self, CONTAINER)) queue(self, 0, false, key);
     });
   }
   ["CCUIContinuousSliderView", "_CCUIBaseSliderContentView"].forEach((name) => {
@@ -880,7 +911,7 @@ function refresh() {
   const before = P.ios18Blur;
   readPrefs();
   rollback(active() && P.ios18Blur);
-  owners.clear(); glassSeen.clear(); stateSeen.clear(); sliders.clear();
+  owners.clear(); glassSeen.clear(); stateSeen.clear(); sliders.clear(); inSlider.clear();
   once("start", "start: debug on, background=" + P.bgBlurEnabled);
   syncBackdrop();
   if (before !== P.ios18Blur) Object.keys(logged).forEach((k) => delete logged[k]);
