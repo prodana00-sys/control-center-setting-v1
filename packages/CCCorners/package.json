@@ -1,7 +1,7 @@
 {
   "id": "com.example.cccorners",
   "name": "CC Corners",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "author": "you",
   "description": "Control Center corner radius and iOS 18 style blur.",
   "section": "Control Center",
@@ -80,6 +80,30 @@
       "max": 2,
       "step": 1,
       "default": 1
+    },
+    {
+      "key": "bgBlurEnabled",
+      "title": "Background blur",
+      "kind": "switch",
+      "default": false
+    },
+    {
+      "key": "bgBlurStyle",
+      "title": "Background blur style: 0 ultra thin, 1 thin, 2 regular, 3 dark",
+      "kind": "slider",
+      "min": 0,
+      "max": 3,
+      "step": 1,
+      "default": 0
+    },
+    {
+      "key": "bgDim",
+      "title": "Background dimming, %",
+      "kind": "slider",
+      "min": 0,
+      "max": 70,
+      "step": 5,
+      "default": 15
     },
     {
       "key": "hook",
