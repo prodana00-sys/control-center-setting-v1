@@ -30,15 +30,16 @@ const logged = {};
 const glassSeen = new Map(); // renderer hash -> size already handled
 const stateSeen = new Map(); // view hash + selector -> last highlighted / selected value
 const KEYS = ["enabled", "radius", "capsuleRadius", "verticalRadius", "largeRadius",
-  "continuous", "clip", "glass", "ios18Blur", "material", "hook", "debug"];
+  "continuous", "clip", "glass", "ios18Blur", "material", "hook", "debug", "bgBlurEnabled", "bgBlurStyle", "bgDim"];
 let P = {};
 let on = true;
 let writing = false; // true while we call setEffect_ ourselves
 
 // Switches may arrive as true/false or 1/0 (also as text).
 const SWITCHES = { enabled: true, continuous: true, clip: true, glass: true,
-  ios18Blur: false, hook: true, debug: true };
-const SLIDERS = { radius: 100, capsuleRadius: 100, verticalRadius: 45, largeRadius: 40, material: 1 };
+  ios18Blur: false, hook: true, debug: true, bgBlurEnabled: false };
+const SLIDERS = { radius: 100, capsuleRadius: 100, verticalRadius: 45, largeRadius: 40, material: 1,
+  bgBlurStyle: 0, bgDim: 15 };
 function readPrefs() {
   KEYS.forEach((k) => {
     const v = pref(k);
@@ -221,6 +222,87 @@ function release(tile) {
   });
 }
 
+// ---------- background blur: ONE view in the Control Center window ----------
+// It only adds its own view and never edits stock or other tweaks' backgrounds.
+// The window hides it together with Control Center, so closed or screen off costs nothing.
+const BG_STYLES = [16, 17, 18, 2]; // ultra thin / thin / regular (dark materials) / dark
+let backdrop = null;               // { view, win, style, dim }
+const wantBackdrop = () => active() && P.bgBlurEnabled;
+const bgStyle = () => BG_STYLES[Math.min(3, Math.max(0, Math.round(P.bgBlurStyle || 0)))];
+
+function removeBackdrop() {
+  if (!backdrop) return;
+  safe(() => backdrop.view.removeFromSuperview(), null, "bg remove");
+  backdrop = null;
+}
+
+function paintBackdrop() {
+  const style = bgStyle(), dim = Math.min(70, Math.max(0, P.bgDim || 0));
+  if (backdrop.style !== style) {
+    backdrop.view.setEffect_(cls("UIBlurEffect").effectWithStyle_(style));
+    backdrop.style = style;
+  }
+  if (backdrop.dim !== dim) {
+    backdrop.view.contentView().setBackgroundColor_(cls("UIColor").colorWithWhite_alpha_(0, dim / 100));
+    backdrop.dim = dim;
+  }
+}
+
+// Just above the stock full-screen material if there is one, else at the bottom of the window.
+function backdropPlace(tile, win) {
+  const chain = [tile];
+  const winKey = win.hash();
+  for (let v = tile; chain.length < 20 && v.hash() !== winKey;) {
+    v = v.superview();
+    if (!v) break;
+    chain.push(v);
+  }
+  const size = win.bounds();
+  let place = { host: win, index: 0, above: "window" };
+  for (let i = chain.length - 1; i > 0; i--) {
+    const subs = chain[i].subviews() || [], child = chain[i - 1].hash();
+    for (let j = 0; j < subs.length && subs[j].hash() !== child; j++) {
+      const b = subs[j].bounds();
+      if (/MaterialView/.test(nameOf(subs[j], subs[j].hash())) &&
+          b[2] >= size[2] * 0.95 && b[3] >= size[3] * 0.95)
+        place = { host: chain[i], index: j + 1, above: nameOf(subs[j], subs[j].hash()) };
+    }
+  }
+  return place;
+}
+
+function ensureBackdrop(tile) {
+  if (!wantBackdrop()) return;
+  safe(() => {
+    const win = tile.window();
+    if (!win) return;
+    const key = win.hash();
+    if (backdrop && backdrop.win === key && backdrop.view.superview()) return; // usual exit
+    const winName = nameOf(win, key);
+    // Never blur a window that might be the whole screen's.
+    if (!/ControlCenter/i.test(winName)) { once("err:bgwin", "err: background: unexpected window " + winName); return; }
+    removeBackdrop();
+    const view = cls("UIVisualEffectView").alloc().initWithEffect_(cls("UIBlurEffect").effectWithStyle_(bgStyle()));
+    ours.add(view.hash());
+    view.setUserInteractionEnabled_(false);
+    const place = backdropPlace(tile, win);
+    view.setFrame_(place.host.bounds());
+    view.setAutoresizingMask_(18);
+    place.host.insertSubview_atIndex_(view, place.index);
+    backdrop = { view, win: key, style: bgStyle(), dim: -1 };
+    paintBackdrop();
+    once("bg", "ok background above " + place.above + " in " + winName);
+  }, null, "background");
+}
+
+// After a settings change or the on/off switch.
+function syncBackdrop() {
+  if (!wantBackdrop()) { removeBackdrop(); return; }
+  if (!backdrop) return;       // the sweep below creates it
+  ours.add(safe(() => backdrop.view.hash(), 0));
+  safe(paintBackdrop, null, "background paint");
+}
+
 // ---------- one pass over one module (views only, no full layer walk) ----------
 // Walk LAYERS: UIKit keeps glass renderers that -subviews does not list.
 function collect(layer, depth, parent, out, steps) {
@@ -255,6 +337,7 @@ function apply(root) {
   const w = b[2], h = b[3];
   if (!(w > 1 && h > 1)) return;
   const tile = root.hash();
+  if (P.bgBlurEnabled && !backdrop && isA(root, CONTAINER)) ensureBackdrop(root);
   if (w > 200 && h > 300) { release(tile); panel(root, tile); return; } // expanded module
   release("panel:" + tile);
   const all = viewsOf(root);
@@ -480,7 +563,10 @@ function installHooks() {
     // isA: a hook on an inherited method may also see other views.
     hook(CONTAINER, "didMoveToWindow", (self, orig) => {
       orig();
-      if (hooking() && (modules.has(self.hash()) || isA(self, CONTAINER))) queue(self, 0.01);
+      if (hooking() && (modules.has(self.hash()) || isA(self, CONTAINER))) {
+        ensureBackdrop(self); // cheap when already there; returns at once if switched off
+        queue(self, 0.01);
+      }
     });
     hook(CONTAINER, "layoutSubviews", (self, orig) => {
       orig();
@@ -534,6 +620,7 @@ function refresh() {
   readPrefs();
   rollback(active() && P.ios18Blur);
   owners.clear(); glassSeen.clear(); stateSeen.clear();
+  syncBackdrop();
   if (before !== P.ios18Blur) Object.keys(logged).forEach((k) => delete logged[k]);
   installHooks();
   installTimer();
