@@ -1,7 +1,7 @@
 {
   "id": "com.example.cccorners",
   "name": "CC Corners",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "you",
   "description": "Control Center corner radius and iOS 18 style blur.",
   "section": "Control Center",
