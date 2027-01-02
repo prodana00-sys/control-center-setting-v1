@@ -27,6 +27,8 @@ const managed = new Map(); // effect view hash -> material
 const names = new Map();   // view hash -> class name (avoids repeated description())
 const modules = new Map(); // module hash -> { view, queued, last }
 const logged = {};
+const glassSeen = new Map(); // renderer hash -> size already handled
+const stateSeen = new Map(); // view hash + selector -> last highlighted / selected value
 const KEYS = ["enabled", "radius", "capsuleRadius", "verticalRadius", "largeRadius",
   "continuous", "clip", "glass", "ios18Blur", "material", "hook", "debug"];
 let P = {};
@@ -48,8 +50,11 @@ function readPrefs() {
 readPrefs();
 const active = () => on && !!P.enabled;
 
+// err: and NO BLUR are always logged once; ok / panel lines only with Debug log on.
 function once(key, text) {
-  if (P.debug && !logged[key]) { logged[key] = true; log(text); }
+  if (logged[key] || (!P.debug && !/^(err|bad|noblur)/.test(key))) return;
+  logged[key] = true;
+  log(text);
 }
 function safe(fn, fallback, tag) {
   try { const v = fn(); return v === undefined ? fallback : v; }
@@ -372,72 +377,75 @@ function panel(root, tile) {
 }
 
 // ---------- scheduling: one queued pass per module, no repeated work ----------
-function entry(view) {
-  const key = view.hash();
-  let m = modules.get(key);
-  if (!m) { m = { view, queued: false, size: "" }; modules.set(key, m); }
-  return m;
-}
+const sizeOf = (b) => Math.round(b[2]) + "x" + Math.round(b[3]);
+const GAP = 300; // ms between two walks of the same module
 
-// force = false: walk only if the module was never done or changed its size.
-// So opening Control Center costs one bounds() call per prepared module.
+// force = false: walk only a new module or one that changed its size.
 function queue(view, delay, force) {
   if (!active() || !view) return;
-  const m = entry(view);
+  const key = view.hash();
+  let m = modules.get(key);
+  if (!m) { m = { view, queued: false, late: false, size: "", last: 0 }; modules.set(key, m); }
   if (m.queued) return;
-  const size = safe(() => String(view.bounds()), "");
-  if (!force && m.size === size) return;
+  if (!force && m.size === safe(() => sizeOf(view.bounds()), "")) return;
   m.queued = true;
-  after(delay || 0.01, () => {
+  // A stretching slider or a growing panel gets one walk per GAP, not one per frame.
+  const wait = Math.max(delay || 0.01, (GAP - (Date.now() - m.last)) / 1000);
+  after(wait, () => {
     m.queued = false;
     if (!active()) return;
     safe(() => {
       const b = m.view.bounds();
-      m.size = String(b);
+      m.size = sizeOf(b);
+      m.last = Date.now();
       apply(m.view);
       // An expanded panel fills in after it has grown: one more pass.
-      if (b[2] > 200 && b[3] > 300) after(0.35, () => safe(() => apply(m.view), null, "panel"));
+      if (b[2] > 200 && b[3] > 300 && !m.late) {
+        m.late = true;
+        after(0.35, () => { m.late = false; if (active()) safe(() => apply(m.view), null, "panel"); });
+      }
     }, null, "apply");
   });
 }
 
-// Tile that holds a view, or null (the view is not part of Control Center).
-function tileOf(view) {
-  let v = view;
-  for (let i = 0; v && i < 14; i++) {
-    if (isA(v, CONTAINER)) return v;
-    v = safe(() => v.superview(), null);
-  }
-  return null;
-}
-
-// Tile or anchor control that holds a view; false inside a round button.
+// Tile or anchor control that holds a view; false inside a round button, null outside.
+// Cached, also the "outside" answer, so system glass elsewhere costs one hash() call.
 function ownerOf(view, hash) {
-  if (owners.has(hash)) return owners.get(hash);
-  let v = view, found = null;
+  const hit = owners.get(hash);
+  if (hit && (hit.owner !== null || Date.now() < hit.until)) return hit.owner;
+  let v = view, top = view, found = null;
   for (let i = 0; v && i < 14; i++) {
     const name = nameOf(v, v.hash());
     if (BUTTON.test(name)) { found = false; break; }
     if (isA(v, CONTAINER)) { found = v; break; }
     if (!found && ANCHORS.some((a) => isA(v, a))) found = v;
+    top = v;
     v = safe(() => v.superview(), null);
   }
-  if (found !== null) owners.set(hash, found);
+  // Not yet in a window: ask again next time.
+  if (found === null && !isA(top, "UIWindow")) return null;
+  if (owners.size > 1500) owners.clear();
+  owners.set(hash, { owner: found, until: Date.now() + 30000 });
   return found;
 }
 
-// A new glass renderer on a prepared module: hide it directly, no tree walk.
+// A glass renderer laid out. Cheapest exits first.
 function onGlass(view) {
   if (view.isHidden()) return;
-  const owner = ownerOf(view, view.hash());
+  const key = view.hash();
+  const ours_ = hidden.get(key);
+  if (ours_) { change(view, "isHidden", "setHidden_", true); return; } // iOS showed it again
+  const owner = ownerOf(view, key);
   if (!owner) return;
-  const key = owner.hash();
-  if (blurs.has(key)) {
-    const all = viewsOf(view);
-    const b = view.bounds(), o = owner.bounds();
-    if (b[2] >= o[2] * 0.85 && b[3] >= o[3] * 0.85 && !hasContent(all, 0)) {
+  const b = view.bounds(), size = sizeOf(b);
+  if (glassSeen.get(key) === size) return; // already decided for this size
+  glassSeen.set(key, size);
+  const tile = owner.hash();
+  if (blurs.has(tile)) { // prepared module: hide directly, no module walk
+    const o = owner.bounds();
+    if (b[2] >= o[2] * 0.85 && b[3] >= o[3] * 0.85 && !hasContent(viewsOf(view), 0)) {
       change(view, "isHidden", "setHidden_", true);
-      hidden.set(view.hash(), { view, tile: key });
+      hidden.set(key, { view, tile });
       return;
     }
   }
@@ -448,26 +456,19 @@ function discover() {
   const list = [];
   if (cls(CONTAINER)) (views(CONTAINER) || []).forEach((v) => list.push(v));
   ANCHORS.forEach((a) => {
-    if (cls(a)) (views(a) || []).forEach((v) => { if (!tileOf(v)) list.push(v); });
+    if (cls(a)) (views(a) || []).forEach((v) => {
+      const o = ownerOf(v, v.hash());
+      if (!o || o.hash() === v.hash()) list.push(v); // not inside a tile
+    });
   });
   return list;
 }
-
-const visible = (v) => safe(() => { const w = v.window(); return !!w && !w.isHidden(); }, true);
 
 // all: every module, also hidden ones, so they are ready before the first swipe.
 function sweep(all) {
   if (!active()) return;
   let i = 0; // spread over several main-queue turns
   discover().forEach((v) => queue(v, 0.01 + 0.012 * i++, all));
-}
-
-// Safety net: one visible module per tick, never a burst.
-let turn = 0;
-function checkOne() {
-  if (!active()) return;
-  const list = discover().filter(visible);
-  if (list.length) queue(list[turn++ % list.length], 0.01, true);
 }
 
 let hooksInstalled = false;
@@ -479,11 +480,11 @@ function installHooks() {
     // isA: a hook on an inherited method may also see other views.
     hook(CONTAINER, "didMoveToWindow", (self, orig) => {
       orig();
-      if (hooking() && isA(self, CONTAINER)) queue(self, 0.01);
+      if (hooking() && (modules.has(self.hash()) || isA(self, CONTAINER))) queue(self, 0.01);
     });
     hook(CONTAINER, "layoutSubviews", (self, orig) => {
       orig();
-      if (hooking() && isA(self, CONTAINER)) queue(self);
+      if (hooking() && (modules.has(self.hash()) || isA(self, CONTAINER))) queue(self);
     });
   }
   // A glass renderer that appears while the panel opens: cover it in its first layout.
@@ -498,10 +499,11 @@ function installHooks() {
     // Glass installed while the panel opens or after a tap: replace it at once.
     hook("UIVisualEffectView", "setEffect:", (self, orig, effect) => {
       orig(effect);
-      if (writing || !hooking() || !P.ios18Blur || !isGlass(effect)) return;
+      if (writing || !hooking() || !P.ios18Blur || !effect) return;
       safe(() => {
-        if (!managed.has(self.hash()) && !tileOf(self)) return;
-        if (!ours.has(self.hash())) swapGlass(self, effect);
+        const key = self.hash();
+        if (ours.has(key) || (!managed.has(key) && !ownerOf(self, key))) return;
+        if (isGlass(effect)) swapGlass(self, effect);
       }, null, "setEffect hook");
     });
   }
@@ -509,18 +511,32 @@ function installHooks() {
     if (!safe(() => cls(LOOSE).instancesRespondToSelector_(sel), false)) return;
     hook(LOOSE, sel, (self, orig, value) => {
       orig(value);
-      if (hooking() && isA(self, LOOSE)) queue(tileOf(self) || self, 0.05, true);
+      if (!hooking()) return;
+      const key = self.hash() + sel;
+      if (stateSeen.get(key) === !!value) return; // same state set again
+      stateSeen.set(key, !!value);
+      const owner = ownerOf(self, self.hash());
+      if (owner) queue(owner, 0.05, true);
     });
   });
+}
+
+// With hooks on, events do the work and the timer is a rare safety net.
+// jinsb itself rests timers while the display is off.
+let slowTimer = false, fastTimer = false;
+function installTimer() {
+  if (P.hook && !slowTimer) { slowTimer = true; every(30, () => { if (P.hook) sweep(false); }); }
+  if (!P.hook && !fastTimer) { fastTimer = true; every(1, () => { if (!P.hook) sweep(false); }); }
 }
 
 function refresh() {
   const before = P.ios18Blur;
   readPrefs();
   rollback(active() && P.ios18Blur);
-  owners.clear();
+  owners.clear(); glassSeen.clear(); stateSeen.clear();
   if (before !== P.ios18Blur) Object.keys(logged).forEach((k) => delete logged[k]);
   installHooks();
+  installTimer();
   sweep(true);
 }
 
@@ -528,11 +544,6 @@ installHooks();
 once("start", "start: enabled=" + P.enabled + " ios18Blur=" + P.ios18Blur + " hook=" + P.hook +
      " large=" + P.largeRadius);
 sweep(true);
-// With hooks: one module every 2 s. Without: look for size changes twice a second.
-let ticks = 0;
-every(0.5, () => {
-  if (!P.hook) sweep(false);
-  if (++ticks % 4 === 0) { sweep(false); checkOne(); }
-});
+installTimer();
 onPrefs(refresh);
 onSwitch((value) => { on = value; refresh(); });
