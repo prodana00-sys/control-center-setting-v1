@@ -37,7 +37,7 @@ let writing = false; // true while we call setEffect_ ourselves
 
 // Switches may arrive as true/false or 1/0 (also as text).
 const SWITCHES = { enabled: true, continuous: true, clip: true, glass: true,
-  ios18Blur: false, hook: true, debug: true, bgBlurEnabled: false };
+  ios18Blur: false, hook: true, debug: false, bgBlurEnabled: false };
 const SLIDERS = { radius: 100, capsuleRadius: 100, verticalRadius: 45, largeRadius: 40, material: 1,
   bgBlurStyle: 0, bgDim: 15 };
 function readPrefs() {
@@ -53,7 +53,9 @@ const active = () => on && !!P.enabled;
 
 // Every line is printed once, and only with Debug log on.
 function once(key, text) {
-  if (logged[key] || !P.debug) return;
+  if (logged[key]) return;
+  const d = pref("debug"); // the switch as it is now
+  if (!(d === true || d === 1 || d === "1" || d === "true")) return;
   logged[key] = true;
   log(text);
 }
@@ -134,30 +136,67 @@ function roundView(view, x) {
   }
 }
 
-// Sliders: no step between the fill and the tile. Heights differ, radius and curve must not.
-function roundSlider(all, w, h, x) {
-  const shape = (layer, whole) => safe(() => {
-    // A partial layer (the fill) is changed only if it rounds itself; flat tops stay flat.
-    if (whole || layer.cornerRadius() > 0) {
-      change(layer, "cornerCurve", "setCornerCurve_", curveFor(x.pct));
-      change(layer, "cornerRadius", "setCornerRadius_", x.r);
-    }
-    if (whole) change(layer, "masksToBounds", "setMasksToBounds_", true);
-    const mask = layer.mask(); // reshaped, never removed
-    if (mask && whole) {
-      change(mask, "cornerCurve", "setCornerCurve_", curveFor(x.pct));
-      change(mask, "cornerRadius", "setCornerRadius_", x.r);
-    }
-  });
+// Sliders: one shape only. Full-height layers get the tile's radius; the partial fill is
+// square and the tile clips it, so its bottom edge cannot differ at any value.
+const sliders = new Map(); // slider view hash -> { items, x, height }
+
+function setConfig(view, r) {
+  if (!P.glass) return;
+  const R = cls("UICornerRadius"), C = cls("UICornerConfiguration");
+  if (!R || !C) return;
+  safe(() => {
+    const key = view.hash() + ":setCornerConfiguration_";
+    const rec = undo.get(key);
+    if (rec && rec.r === r) return;
+    change(view, "cornerConfiguration", "setCornerConfiguration_",
+      C.configurationWithUniformRadius_(R.fixedRadius_(r)));
+    if (undo.has(key)) undo.get(key).r = r;
+  }, null, "glass shape");
+}
+
+// Every full-width view and plain layer of a slider.
+function sliderItems(all, w) {
+  const items = [];
   all.forEach((n) => {
     if (n.w < w * 0.85 || n.w > w * 1.15 || ours.has(safe(() => n.view.hash(), 0))) return;
     const layer = n.view.layer();
-    shape(layer, n.h >= h * 0.85);
+    items.push({ view: n.view, layer, name: n.name });
     (safe(() => layer.sublayers(), []) || []).forEach((l) => safe(() => {
-      const b = l.bounds();
-      if (!l.delegate() && b[2] >= w * 0.85) shape(l, b[3] >= h * 0.85);
+      if (!l.delegate() && l.bounds()[2] >= w * 0.85) items.push({ view: null, layer: l, name: "layer" });
     }));
   });
+  return items;
+}
+
+function shapeSlider(items, height, x) {
+  items.forEach((it) => safe(() => {
+    const full = it.layer.bounds()[3] >= height * 0.98;
+    const r = full ? x.r : 0;
+    change(it.layer, "cornerCurve", "setCornerCurve_", curveFor(x.pct));
+    change(it.layer, "cornerRadius", "setCornerRadius_", r);
+    if (full) change(it.layer, "masksToBounds", "setMasksToBounds_", true);
+    if (it.view) setConfig(it.view, r);
+    const mask = it.layer.mask(); // reshaped, never removed
+    if (mask && full) {
+      change(mask, "cornerCurve", "setCornerCurve_", curveFor(x.pct));
+      change(mask, "cornerRadius", "setCornerRadius_", r);
+      once("mask:" + it.name, "ok slider mask on " + it.name);
+    }
+  }, null, "slider"));
+}
+
+// The slider moves its fill in its own layout, which leaves the tile's size as it was.
+function onSliderLayout(view) {
+  const key = view.hash();
+  const b = view.bounds(), w = b[2], h = b[3];
+  if (!(w > 1 && h / w >= 1.6)) return; // vertical CC sliders only
+  let c = sliders.get(key);
+  if (!c || c.height !== h) {
+    c = { items: sliderItems(viewsOf(view), w), height: h, x: radiusFor("slider", w, h) };
+    sliders.set(key, c);
+    once("slider", "ok slider layers: " + c.items.map((i) => i.name).join(","));
+  }
+  shapeSlider(c.items, c.height, c.x);
 }
 
 // ---------- blur ----------
@@ -257,6 +296,45 @@ let backdrop = null;               // { view, win, style, dim }
 const wantBackdrop = () => active() && P.bgBlurEnabled;
 const bgStyle = () => BG_STYLES[Math.min(3, Math.max(0, Math.round(P.bgBlurStyle || 0)))];
 
+// Core Animation draws the fade by itself: one bridge burst per transition, nothing per frame.
+function fade(open) {
+  if (!backdrop || backdrop.open === open) return;
+  backdrop.open = open;
+  backdrop.view.setAlpha_(open ? 1 : 0);
+  safe(() => {
+    const a = cls("CABasicAnimation").animationWithKeyPath_("opacity");
+    const num = (v) => cls("NSNumber").numberWithDouble_(v);
+    a.setFromValue_(num(open ? 0 : 1));
+    a.setToValue_(num(open ? 1 : 0));
+    a.setDuration_(open ? 0.3 : 0.25);
+    backdrop.view.layer().addAnimation_forKey_(a, "cccorners.fade");
+  }, null, "bg fade");
+  once("bg:" + (open ? "in" : "out"), "ok background fade " + (open ? "in" : "out"));
+}
+
+let transitionsHooked = false;
+function hookTransitions() {
+  if (transitionsHooked || !P.hook) return;
+  transitionsHooked = true;
+  // Only the root controller of the Control Center window: paging and modules are ignored.
+  [["viewWillAppear:", true], ["viewWillDisappear:", false]].forEach(([sel, open]) => {
+    hook("UIViewController", sel, (self, orig, animated) => {
+      orig(animated);
+      if (backdrop && backdrop.vc && hooking() && self.hash() === backdrop.vc)
+        safe(() => fade(open), null, "bg controller");
+    });
+  });
+  hook("UIWindow", "setHidden:", (self, orig, value) => {
+    orig(value);
+    if (!backdrop || !hooking() || self.hash() !== backdrop.win) return;
+    safe(() => {
+      if (!value) return fade(true);
+      backdrop.open = false;        // closed
+      backdrop.view.setAlpha_(1);   // if no open signal comes, it behaves as a static layer
+    }, null, "bg window");
+  });
+}
+
 function removeBackdrop() {
   if (!backdrop) return;
   safe(() => backdrop.view.removeFromSuperview(), null, "bg remove");
@@ -318,8 +396,10 @@ function ensureBackdrop(tile) {
     view.setFrame_(place.host.bounds());
     view.setAutoresizingMask_(18);
     place.host.insertSubview_atIndex_(view, place.index);
-    backdrop = { view, win: key, style: bgStyle(), dim: -1 };
+    backdrop = { view, win: key, style: bgStyle(), dim: -1, open: false,
+      vc: safe(() => win.rootViewController().hash(), 0) };
     paintBackdrop();
+    hookTransitions();
     once("bg", "ok background above " + place.above + " in " + winName);
   }, null, "background");
 }
@@ -330,6 +410,8 @@ function syncBackdrop() {
   if (!backdrop) return;       // the sweep below creates it
   ours.add(safe(() => backdrop.view.hash(), 0));
   safe(paintBackdrop, null, "background paint");
+  if (P.hook) hookTransitions();
+  else safe(() => backdrop.view.setAlpha_(1), null, "bg reset");
 }
 
 // ---------- one pass over one module (views only, no full layer walk) ----------
@@ -392,7 +474,7 @@ function apply(root) {
     }
   });
 
-  if (kind === "slider") roundSlider(all, w, h, base);
+  if (kind === "slider") { sliders.clear(); shapeSlider(sliderItems(all, w), h, base); }
   if (P.ios18Blur) blurModule(root, tile, all, { w, h, kind, base, player, full, small });
 }
 
@@ -631,6 +713,13 @@ function installHooks() {
       if (hooking() && (modules.has(self.hash()) || isA(self, CONTAINER))) queue(self);
     });
   }
+  ["CCUIContinuousSliderView", "_CCUIBaseSliderContentView"].forEach((name) => {
+    if (!cls(name)) return;
+    hook(name, "layoutSubviews", (self, orig) => {
+      orig();
+      if (hooking()) safe(() => onSliderLayout(self), null, "slider hook");
+    });
+  });
   // A glass renderer that appears while the panel opens: cover it in its first layout.
   GLASS_VIEWS.forEach((name) => {
     if (!cls(name)) return;
@@ -677,7 +766,8 @@ function refresh() {
   const before = P.ios18Blur;
   readPrefs();
   rollback(active() && P.ios18Blur);
-  owners.clear(); glassSeen.clear(); stateSeen.clear();
+  owners.clear(); glassSeen.clear(); stateSeen.clear(); sliders.clear();
+  once("start", "start: debug on, hook=" + P.hook + " background=" + P.bgBlurEnabled);
   syncBackdrop();
   if (before !== P.ios18Blur) Object.keys(logged).forEach((k) => delete logged[k]);
   installHooks();
